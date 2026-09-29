@@ -649,7 +649,17 @@ function setupEventListeners() {
       if (errors.length === 0) {
         // newFile() may await an unsaved-changes prompt; without awaiting it the
         // sidebar reloads behind the still-open dialog.
-        if (deletedOpenFile) await newFile();
+        if (deletedOpenFile) {
+          // The file it would ask about no longer exists, and the delete cannot be
+          // taken back, so there is nothing for the user to decide. Left to ask,
+          // newFile() gave them a Cancel — and a null path turned Save into a Save
+          // As they could also cancel — and either answer made it return before
+          // resetting the editor, stranding isModified at true. Every file opened
+          // afterwards hit the unsaved prompt instead, with the caret stuck on its
+          // buttons, and nothing but a restart could clear it.
+          isModified = false;
+          await newFile();
+        }
       } else {
         alert(`Some items could not be deleted:\n${errors.join('\n')}`);
       }
@@ -3668,6 +3678,8 @@ function cleanupLiveEditMode() {
   previewContent.removeEventListener('mouseup', handleLiveMouseUp);
   previewContent.removeEventListener('blur', handleLiveEditBlur);
   previewContent.removeEventListener('paste', handleLivePaste);
+  previewContent.removeEventListener('copy', handleLiveCopy);
+  previewContent.removeEventListener('cut', handleLiveCut);
   lastActiveBlock = null;
   liveEditedBlocks = new WeakSet();
 }
@@ -3772,6 +3784,12 @@ function renderLiveEditMode() {
   previewContent.removeEventListener('paste', handleLivePaste);
   previewContent.addEventListener('paste', handleLivePaste);
 
+  previewContent.removeEventListener('copy', handleLiveCopy);
+  previewContent.addEventListener('copy', handleLiveCopy);
+
+  previewContent.removeEventListener('cut', handleLiveCut);
+  previewContent.addEventListener('cut', handleLiveCut);
+
   requestAnimationFrame(updateLiveScrollControls);
   renderLiveHeadingNav(getMarkdownHeaders());
   requestAnimationFrame(() => {
@@ -3835,9 +3853,14 @@ function handleLiveMouseUp(e) {
 }
 
 // Sync contentEditable HTML → markdown textarea (no re-render)
+// A heading the user emptied out is as blank as an empty paragraph. Left off this
+// list it serialised through Turndown instead, writing a literal "## <br>" into
+// the file for a line that shows nothing.
+const EMPTY_LIVE_BLOCK_TAGS = /^(?:P|DIV|H[1-6])$/;
+
 function isEmptyLiveBlock(node) {
   if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
-  if (node.nodeName !== 'P' && node.nodeName !== 'DIV') return false;
+  if (!EMPTY_LIVE_BLOCK_TAGS.test(node.nodeName)) return false;
 
   // Cheap reject first: cloning every block on every serialize is itself O(document).
   if ((node.textContent || '').replace(/\u00a0/g, '').trim() !== '') return false;
@@ -3944,6 +3967,136 @@ function handleLiveEditInput() {
   if (block) liveEditedBlocks.add(block);
 }
 
+// Chromium's plain-text serialisation of the document is not the document's own
+// line structure: it puts a blank line between every pair of <p> blocks. Two
+// paragraphs sitting on adjacent lines on screen therefore paste out with an
+// empty line between them — the blank line the user just deleted coming straight
+// back — and a blank line they kept comes back as three. Copying has to follow
+// what the document looks like, the way the rest of live mode does.
+const LIVE_COPY_HTML_MARKER = '<!--mk-live-copy-->';
+
+const LIVE_BLOCK_TAGS = /^(P|DIV|H[1-6]|UL|OL|LI|BLOCKQUOTE|PRE|TABLE|THEAD|TBODY|TR|HR)$/;
+
+// marked writes a newline between the blocks it renders, and those whitespace
+// text nodes travel with any copy of the document. They are markup, not content:
+// counted as lines they put a blank line back between every pair of blocks, and
+// pasted back contentEditable wraps each one in a paragraph of its own, so a copy
+// round trip grew exactly the blank lines this whole path exists to avoid.
+function stripMarkupWhitespace(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const markup = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.textContent.trim()) continue;
+    // Whitespace inside a code block is the code itself.
+    if (node.parentElement && node.parentElement.closest('pre, code')) continue;
+    // Only whitespace that sits against a block is markup. The space between two
+    // words of a sentence borders text, and has to stay.
+    const bordersBlock = [node.previousSibling, node.nextSibling].some(
+      sibling => sibling && sibling.nodeType === Node.ELEMENT_NODE &&
+        LIVE_BLOCK_TAGS.test(sibling.nodeName));
+    if (bordersBlock) markup.push(node);
+  }
+  markup.forEach(node => node.remove());
+}
+
+function liveSelectionToPlainText(range) {
+  // innerText is defined in terms of layout, so the staged copy has to sit in
+  // the document to be measured. Anything that takes it out of layout (a
+  // detached node, display:none) degrades innerText to textContent and loses
+  // every line break in the selection.
+  const staging = document.createElement('div');
+  staging.style.cssText = 'position:fixed;left:-99999px;top:0';
+  staging.appendChild(range.cloneContents());
+  stripMarkupWhitespace(staging);
+  document.body.appendChild(staging);
+
+  try {
+    // Chromium parks a placeholder <br> inside an otherwise empty block to keep
+    // it visible. It stands for no line of its own, so left in place it doubles
+    // every blank line the user did keep.
+    staging.querySelectorAll('p, div, h1, h2, h3, h4, h5, h6').forEach(block => {
+      if (!isEmptyLiveBlock(block)) return;
+      block.querySelectorAll('br').forEach(br => br.remove());
+    });
+
+    // innerText gives a <p> a blank line on either side but a <div> only a
+    // single break. The staged copy is never shown to anyone, so retagging it
+    // costs nothing and makes one paragraph worth exactly one line.
+    staging.querySelectorAll('p').forEach(paragraph => {
+      const line = document.createElement('div');
+      while (paragraph.firstChild) line.appendChild(paragraph.firstChild);
+      paragraph.replaceWith(line);
+    });
+
+    // Read per top-level block and joined, rather than taken off the container
+    // in one go: a block emptied above has no innerText of its own, so reading
+    // the whole container would drop the blank lines that are still content.
+    return Array.from(staging.childNodes)
+      .map(node => {
+        if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+        // A <pre> ends with the source's own closing newline, which the layout
+        // does not draw as a line of its own. The break between blocks is the
+        // join's job, so a block never carries its own.
+        return (node.innerText || '').replace(/\n$/, '');
+      })
+      .join('\n')
+      .replace(/\n+$/, '');
+  } finally {
+    staging.remove();
+  }
+}
+
+// Every HTML insertion goes through here so none of it carries marked's
+// between-block newlines into the document, where contentEditable turns each one
+// into an empty paragraph — a blank line the user never typed, which then
+// serialises into the file and is still there after switching files.
+function insertLiveHtml(html) {
+  const rendered = document.createElement('div');
+  rendered.innerHTML = DOMPurify.sanitize(html);
+  stripMarkupWhitespace(rendered);
+  // execCommand keeps the browser's own caret and selection handling, and fires
+  // input so the block cache stays in step.
+  document.execCommand('insertHTML', false, rendered.innerHTML);
+}
+
+function handleLiveCopy(e) {
+  const clipboard = e.clipboardData;
+  if (!clipboard) return;
+
+  const selection = window.getSelection();
+  if (!selection.rangeCount || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  if (!previewContent.contains(range.commonAncestorContainer)) return;
+
+  const richText = document.createElement('div');
+  richText.appendChild(range.cloneContents());
+  stripMarkupWhitespace(richText);
+
+  e.preventDefault();
+  clipboard.setData('text/plain', liveSelectionToPlainText(range));
+  // Writing text/plain replaces the whole clipboard, so the rich-text flavour
+  // has to be put back by hand or a paste into a document editor arrives with
+  // its formatting stripped. The marker lets a paste back into this editor
+  // recognise its own HTML and keep the block structure, which the single
+  // newlines above deliberately no longer carry.
+  clipboard.setData('text/html', LIVE_COPY_HTML_MARKER + richText.innerHTML);
+}
+
+function handleLiveCut(e) {
+  handleLiveCopy(e);
+  // The copy declined this selection, so the browser's own cut still applies.
+  if (!e.defaultPrevented) return;
+
+  // preventDefault also stopped the browser from removing the selection.
+  // execCommand does not fire beforeinput, which is where the live editor's
+  // history hangs, so the pre-cut state is recorded the way a paste does.
+  breakHistoryCoalescing();
+  recordEditorState();
+  document.execCommand('delete');
+  breakHistoryCoalescing();
+}
+
 // The plain textarea already forces plain-text paste; the contentEditable did not,
 // so clipboard HTML from a browser went straight into the document unsanitised —
 // span/style soup that Turndown mangles, and a large paste that floods the DOM.
@@ -3954,6 +4107,17 @@ function handleLivePaste(e) {
   e.preventDefault();
   // A paste is its own undo step, never merged into the surrounding typing run.
   breakHistoryCoalescing();
+
+  // Copied out of this editor: the block structure is already in the HTML and is
+  // ours to reinstate. The plain-text path below would read the single newline
+  // that now separates two paragraphs as a soft break and merge them into one.
+  const clipboardHtml = clipboard.getData('text/html') || '';
+  if (clipboardHtml.includes(LIVE_COPY_HTML_MARKER)) {
+    recordEditorState();
+    insertLiveHtml(clipboardHtml.replace(LIVE_COPY_HTML_MARKER, ''));
+    breakHistoryCoalescing();
+    return;
+  }
 
   const plainText = clipboard.getData('text/plain');
   if (plainText) {
@@ -3971,7 +4135,7 @@ function handleLivePaste(e) {
       // pastes in with dozens of stray blank lines, and its headings and lists
       // stay literal text. Parsing the clipboard as Markdown gives real blocks and
       // lets blank lines do what they mean: separate paragraphs.
-      document.execCommand('insertHTML', false, DOMPurify.sanitize(marked.parse(plainText)));
+      insertLiveHtml(marked.parse(plainText));
     } else {
       // A single line has no block structure to recover, and must stay inline so
       // pasting a word mid-sentence does not break the paragraph in two.
