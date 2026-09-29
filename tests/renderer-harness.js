@@ -164,8 +164,6 @@ function createRendererHarness(options = {}) {
     clearTimeout(handle) {
       if (handle && typeof handle === 'object') handle.cancelled = true;
     },
-    alert() {},
-    confirm: () => true,
     Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
     NodeFilter: { SHOW_TEXT: 4 },
     lucide: { createIcons() {} },

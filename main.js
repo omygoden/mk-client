@@ -244,6 +244,26 @@ ipcMain.handle('dialog:saveFileAs', async (event, defaultPath) => {
   return result.filePath;
 });
 
+// IPC Handlers: Alert / Confirm Dialogs
+// The renderer's own alert()/confirm() are Chromium modals that leave the page
+// without keyboard focus once they close: textareas and the live editor stop
+// taking input until the window is blurred and refocused. A dialog owned by the
+// main process hands focus back to the window properly.
+ipcMain.handle('dialog:alert', async (event, message) => {
+  await dialog.showMessageBox(mainWindow, { message, buttons: ['OK'] });
+});
+
+ipcMain.handle('dialog:confirm', async (event, message) => {
+  const result = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Delete', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    message
+  });
+  return result.response === 0;
+});
+
 // IPC Handler: Read File
 ipcMain.handle('file:read', async (event, filePath) => {
   try {

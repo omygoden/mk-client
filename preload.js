@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openFile: () => ipcRenderer.invoke('dialog:openFile'),
   openDirectory: () => ipcRenderer.invoke('dialog:openDirectory'),
   saveFileAs: (defaultPath) => ipcRenderer.invoke('dialog:saveFileAs', defaultPath),
+  alert: (message) => ipcRenderer.invoke('dialog:alert', message),
+  confirm: (message) => ipcRenderer.invoke('dialog:confirm', message),
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
   writeFile: (filePath, content) => ipcRenderer.invoke('file:write', filePath, content),
   createInDir: (parentDir, fileName) => ipcRenderer.invoke('file:create-in-dir', parentDir, fileName),

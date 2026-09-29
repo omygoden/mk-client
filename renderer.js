@@ -527,7 +527,7 @@ function setupEventListeners() {
     if (!targetPath) return;
     const result = await window.electronAPI.showItemInFolder(targetPath);
     if (!result.success) {
-      alert(`Error showing item: ${result.error}`);
+      await showAlert(`Error showing item: ${result.error}`);
     }
   });
 
@@ -544,7 +544,7 @@ function setupEventListeners() {
         await navigator.clipboard.writeText(text);
       }
     } catch (error) {
-      alert(`Error copying path: ${error.message}`);
+      await showAlert(`Error copying path: ${error.message}`);
     }
   });
 
@@ -554,7 +554,7 @@ function setupEventListeners() {
     contextMenu.style.display = 'none';
     const parentDir = getContextCreationDirectory();
     if (!parentDir) {
-      alert('Please select a folder before creating a file.');
+      showAlert('Please select a folder before creating a file.');
       return;
     }
     showInputDialog('Create New File', 'Untitled', 'Enter filename', async (val) => {
@@ -566,7 +566,7 @@ function setupEventListeners() {
         loadFile(result.filePath, '', result.fileName);
         return true;
       } else {
-        alert(`Error creating file: ${result.error}`);
+        await showAlert(`Error creating file: ${result.error}`);
         return false;
       }
     });
@@ -579,7 +579,7 @@ function setupEventListeners() {
     contextMenu.style.display = 'none';
     const parentDir = getContextCreationDirectory();
     if (!parentDir) {
-      alert('Please select a folder before creating a folder.');
+      showAlert('Please select a folder before creating a folder.');
       return;
     }
     showInputDialog('Create New Folder', 'New Folder', 'Enter folder name', async (val) => {
@@ -589,7 +589,7 @@ function setupEventListeners() {
         if (currentSidebarDir) await loadSidebarDirectory(currentSidebarDir);
         return true;
       } else {
-        alert(`Error creating folder: ${result.error}`);
+        await showAlert(`Error creating folder: ${result.error}`);
         return false;
       }
     });
@@ -614,7 +614,7 @@ function setupEventListeners() {
         if (currentSidebarDir) await loadSidebarDirectory(currentSidebarDir);
         return true;
       } else {
-        alert(`Error renaming: ${result.error}`);
+        await showAlert(`Error renaming: ${result.error}`);
         return false;
       }
     });
@@ -628,7 +628,9 @@ function setupEventListeners() {
     const label = targetPaths.length === 1
       ? `"${targetPaths[0].split(/[/\\]/).pop()}"`
       : `${targetPaths.length} selected items`;
-    const confirmDelete = confirm(`Are you sure you want to delete ${label}?`);
+    // Not window.confirm(): once that closes, Electron leaves the page without
+    // keyboard focus, and every file opened afterwards refuses typing.
+    const confirmDelete = await window.electronAPI.confirm(`Are you sure you want to delete ${label}?`);
     if (confirmDelete) {
       const errors = [];
       // An unsaved new document already has a null path, so "no current path" is
@@ -661,7 +663,7 @@ function setupEventListeners() {
           await newFile();
         }
       } else {
-        alert(`Some items could not be deleted:\n${errors.join('\n')}`);
+        await showAlert(`Some items could not be deleted:\n${errors.join('\n')}`);
       }
       selectedFileTreePaths.clear();
       selectedPathForContextMenu = null;
@@ -2451,7 +2453,7 @@ async function openRecentItem(item) {
   const readResult = await window.electronAPI.readFile(item.path);
   if (!readResult.success) {
     removeRecentItem(item.type, item.path);
-    alert(`The recent file is no longer available:\n${item.path}\n\n${readResult.error}`);
+    await showAlert(`The recent file is no longer available:\n${item.path}\n\n${readResult.error}`);
     focusActiveEditor(previousOffset);
     return;
   }
@@ -2767,6 +2769,12 @@ function updateActiveLiveHeading(activeHeading = null) {
 
 // --- File Operations ---
 
+// Not window.alert(): once that closes, Electron leaves the page without keyboard
+// focus, and the editor refuses typing until the window is refocused.
+function showAlert(message) {
+  return window.electronAPI.alert(message);
+}
+
 let unsavedPromptResolve = null;
 
 function resolveUnsavedPrompt(choice) {
@@ -2890,7 +2898,7 @@ async function saveFile() {
       focusActiveEditor(previousOffset);
       return true;
     } else {
-      alert(`Error saving file: ${result.error}`);
+      await showAlert(`Error saving file: ${result.error}`);
       focusActiveEditor(previousOffset);
       return false;
     }
@@ -2918,7 +2926,7 @@ async function saveFile() {
         focusActiveEditor(previousOffset);
         return true;
       } else {
-        alert(`Error saving file: ${result.error}`);
+        await showAlert(`Error saving file: ${result.error}`);
         focusActiveEditor(previousOffset);
         return false;
       }
@@ -2998,7 +3006,7 @@ async function loadSidebarDirectory(dirPath) {
     if (btnRefreshSidebar) {
       btnRefreshSidebar.style.display = 'none';
     }
-    alert(`Error loading folder: ${result.error}`);
+    await showAlert(`Error loading folder: ${result.error}`);
     return false;
   }
 }
@@ -3075,7 +3083,7 @@ async function openSidebarFile(filePath) {
     return true;
   }
 
-  alert(`Error reading file: ${readResult.error}`);
+  await showAlert(`Error reading file: ${readResult.error}`);
   focusActiveEditor(previousOffset);
   return false;
 }
@@ -3131,7 +3139,7 @@ if (btnNewFileSidebar) {
           loadFile(result.filePath, '', result.fileName);
           return true;
         } else {
-          alert(`Error creating file: ${result.error}`);
+          await showAlert(`Error creating file: ${result.error}`);
           return false;
         }
       });
@@ -3285,7 +3293,7 @@ function renderDirectoryTree(files, container, depth = 0) {
             const details = result.errors && result.errors.length
               ? result.errors.map((item) => `${item.path}: ${item.error}`).join('\n')
               : result.error;
-            alert(`Some items could not be moved:\n${details}`);
+            await showAlert(`Some items could not be moved:\n${details}`);
           }
         }
       });
@@ -3343,7 +3351,7 @@ async function exportPdf() {
   // Grab the rendered HTML inside previewContent
   const htmlContent = previewContent.innerHTML;
   if (!htmlContent || htmlContent.trim() === '') {
-    alert('Document is empty, nothing to export.');
+    await showAlert('Document is empty, nothing to export.');
     return;
   }
 
@@ -3357,16 +3365,16 @@ async function exportPdf() {
 
   const result = await window.electronAPI.exportPdf(htmlContent, defaultName);
   if (result.success) {
-    alert(`Successfully exported PDF to: ${result.filePath}`);
+    await showAlert(`Successfully exported PDF to: ${result.filePath}`);
   } else if (!result.canceled) {
-    alert(`Failed to export PDF: ${result.error}`);
+    await showAlert(`Failed to export PDF: ${result.error}`);
   }
 }
 
 async function exportHtml() {
   const htmlContent = previewContent.innerHTML;
   if (!htmlContent || htmlContent.trim() === '') {
-    alert('Document is empty, nothing to export.');
+    await showAlert('Document is empty, nothing to export.');
     return;
   }
 
@@ -3379,9 +3387,9 @@ async function exportHtml() {
 
   const result = await window.electronAPI.exportHtml(htmlContent, defaultName);
   if (result.success) {
-    alert(`Successfully exported HTML to: ${result.filePath}`);
+    await showAlert(`Successfully exported HTML to: ${result.filePath}`);
   } else if (!result.canceled) {
-    alert(`Failed to export HTML: ${result.error}`);
+    await showAlert(`Failed to export HTML: ${result.error}`);
   }
 }
 
@@ -4217,7 +4225,7 @@ async function submitInputDialog() {
     }
     closeInputDialog();
   } catch (error) {
-    alert(`Operation failed: ${error.message}`);
+    await showAlert(`Operation failed: ${error.message}`);
     isInputModalSubmitting = false;
     btnModalConfirm.disabled = false;
     btnModalCancel.disabled = false;
