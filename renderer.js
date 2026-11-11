@@ -2529,7 +2529,34 @@ function configureMarkdownRenderer() {
     headerIds: true,
     mangle: false
   });
+  // The highlight button writes ==text== in source mode and <mark> in live mode,
+  // and Turndown maps <mark> back to ==text==. Standard Markdown has no highlight
+  // syntax, so without this the marks rendered as literal "==" and vanished from
+  // live mode on the next re-render (mode or file switch).
+  if (typeof marked.use === 'function') marked.use({ extensions: [highlightMarkdownExtension] });
 }
+
+const highlightMarkdownExtension = {
+  name: 'highlight',
+  level: 'inline',
+  start(src) {
+    const index = src.indexOf('==');
+    return index < 0 ? undefined : index;
+  },
+  tokenizer(src) {
+    const match = /^==(?=\S)([\s\S]*?\S)==(?!=)/.exec(src);
+    if (!match) return undefined;
+    return {
+      type: 'highlight',
+      raw: match[0],
+      text: match[1],
+      tokens: this.lexer.inlineTokens(match[1])
+    };
+  },
+  renderer(token) {
+    return `<mark>${this.parser.parseInline(token.tokens)}</mark>`;
+  }
+};
 
 function renderMarkdown() {
   const markdownText = markdownTextarea.value;
@@ -3462,6 +3489,15 @@ function initTurndown() {
       filter: 'table',
       replacement: function (_content, node) {
         return tableElementToMarkdown(node);
+      }
+    });
+
+    // Turndown has no rule for <mark> and keeps only its text, which dropped
+    // every live-mode highlight as soon as the document was serialised.
+    turndownService.addRule('highlight', {
+      filter: 'mark',
+      replacement: function (content) {
+        return content.trim() ? `==${content}==` : content;
       }
     });
 

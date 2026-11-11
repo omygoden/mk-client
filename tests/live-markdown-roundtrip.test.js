@@ -95,3 +95,21 @@ test('drops the trailing placeholder an older save left in the file', () => {
   assert.equal(parse('正文\n\n<p><br></p>').trim(), '<p>正文</p>');
   assert.equal(parse('正文\n\n<p>&nbsp;</p>').trim(), '<p>正文</p>');
 });
+
+test('a live-mode highlight survives the save/reopen round trip', () => {
+  const toMarkdown = createTurndownHarness();
+
+  const markdown = toMarkdown('<p>前<mark>高亮<strong>粗</strong></mark>后</p>');
+
+  assert.equal(markdown, '前==高亮**粗**==后');
+  assert.equal(marked.parse(markdown).trim(), '<p>前<mark>高亮<strong>粗</strong></mark>后</p>');
+});
+
+test('highlight syntax leaves ordinary equals signs alone', () => {
+  createTurndownHarness();
+
+  assert.equal(marked.parse('a == b').trim(), '<p>a == b</p>');
+  assert.equal(marked.parse('== x ==').trim(), '<p>== x ==</p>');
+  assert.equal(marked.parse('`==x==`').trim(), '<p><code>==x==</code></p>');
+  assert.equal(marked.parse('==a==').trim(), '<p><mark>a</mark></p>');
+});
