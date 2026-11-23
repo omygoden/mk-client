@@ -220,6 +220,14 @@
         </div>
       </section>
 
+      <!-- Open Document Tabs -->
+      <div class="doc-tabs-bar">
+        <div id="doc-tabs" class="doc-tabs" role="tablist" aria-label="打开的文件"></div>
+        <button id="btn-new-tab" class="doc-tab-new" type="button" title="新建标签页 (Ctrl+N)">
+          <i data-lucide="plus"></i>
+        </button>
+      </div>
+
       <!-- Editor & Preview Panel -->
       <section class="editor-pane-container">
         <!-- Shared Find / Replace Bar (available in every editor mode) -->
@@ -317,6 +325,19 @@ console.log('Hello World');
     <button id="ctx-create-folder"><i data-lucide="folder-plus"></i> New Folder</button>
     <button id="ctx-rename-item"><i data-lucide="edit-3"></i> Rename</button>
     <button id="ctx-delete-item"><i data-lucide="trash-2"></i> Delete</button>
+  </div>
+
+  <!-- Document Tab Context Menu -->
+  <div id="tab-context-menu" class="context-menu tab-context-menu" style="display: none;">
+    <button id="tctx-close"><i data-lucide="x"></i> <span>关闭</span> <kbd>Ctrl+W</kbd></button>
+    <button id="tctx-close-others"><i data-lucide="copy-x"></i> <span>关闭其他</span></button>
+    <button id="tctx-close-right"><i data-lucide="arrow-right-to-line"></i> <span>关闭右侧</span></button>
+    <button id="tctx-close-saved"><i data-lucide="check-check"></i> <span>关闭已保存</span></button>
+    <button id="tctx-close-all"><i data-lucide="x-circle"></i> <span>全部关闭</span></button>
+    <div class="ctx-menu-divider"></div>
+    <button id="tctx-copy-path"><i data-lucide="copy"></i> <span>复制路径</span></button>
+    <button id="tctx-show-in-folder"><i data-lucide="folder-search"></i> <span>在文件夹中显示</span></button>
+    <button id="tctx-reveal-sidebar"><i data-lucide="locate"></i> <span>在侧栏中定位</span></button>
   </div>
 
   <!-- Editor Right-Click Context Menu -->

@@ -26,6 +26,7 @@ app.commandLine.appendSwitch('v8-cache-options', 'code');  // Enable V8 code cac
 app.commandLine.appendSwitch('js-flags', '--optimize-for-size --max-old-space-size=512');
 
 let mainWindow;
+let dirtyDocumentCount = 0;
 let pendingOpenFilePath = getOpenableFilePathFromArgs(process.argv);
 
 function getOpenableFilePathFromArgs(args) {
@@ -121,6 +122,33 @@ function createWindow() {
     if (isToggleDevTools && input.type === 'keyDown') {
       mainWindow.webContents.toggleDevTools();
       event.preventDefault();
+      return;
+    }
+
+    // Ctrl/Cmd+W closes the active document tab instead of the whole window.
+    const isCloseTab = (input.control || input.meta) && !input.shift && !input.alt &&
+      input.key.toLowerCase() === 'w';
+    if (isCloseTab && input.type === 'keyDown') {
+      event.preventDefault();
+      mainWindow.webContents.send('tab:closeActive');
+    }
+  });
+
+  // Unsaved tabs would be lost silently on quit, so ask first.
+  dirtyDocumentCount = 0;
+  mainWindow.on('close', (event) => {
+    if (dirtyDocumentCount <= 0) return;
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning',
+      buttons: ['取消', '放弃修改并退出'],
+      defaultId: 0,
+      cancelId: 0,
+      message: `有 ${dirtyDocumentCount} 个文件尚未保存`,
+      detail: '退出后这些修改将会丢失。'
+    });
+    if (choice === 0) {
+      event.preventDefault();
+      mainWindow.webContents.send('window:closeCancelled');
     }
   });
 
@@ -191,6 +219,11 @@ ipcMain.on('window:maximize', () => {
   } else {
     mainWindow.maximize();
   }
+});
+
+ipcMain.on('window:setDirtyCount', (event, count) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  dirtyDocumentCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
 });
 
 ipcMain.on('window:close', () => {

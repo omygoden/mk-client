@@ -18,6 +18,11 @@ A premium, modern, distraction-free Markdown editor inspired by Typora, designed
 - **Writers' Focus Features**:
   - **Zen Mode**: Distraction-free full-screen writing without sidebars or toolbars.
   - **Typewriter Mode**: Keeps the cursor line vertically centered on the screen.
+- **Multi-Tab Editing**:
+  - Open several files at once in tabs above the editor; each tab keeps its own unsaved edits, undo history and scroll position.
+  - `Ctrl/Cmd+N` new tab, `Ctrl/Cmd+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs, middle-click to close, drag to reorder.
+  - Right-click a tab to close it, close others / to the right / saved / all, copy its path, show it in the folder, or reveal it in the sidebar.
+  - Open tabs are restored on the next launch; quitting with unsaved tabs asks for confirmation.
 - **Full File & Folder Browsing**:
   - Open a directory to display a file explorer tree in the sidebar.
   - Scan directories and display nested Markdown files (`.md`, `.markdown`, `.txt`).

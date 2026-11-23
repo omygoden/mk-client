@@ -25,7 +25,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('file:openExternal', listener);
     return () => ipcRenderer.removeListener('file:openExternal', listener);
   },
-  
+  setDirtyCount: (count) => ipcRenderer.send('window:setDirtyCount', count),
+  onCloseActiveTab: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('tab:closeActive', listener);
+    return () => ipcRenderer.removeListener('tab:closeActive', listener);
+  },
+  onCloseCancelled: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('window:closeCancelled', listener);
+    return () => ipcRenderer.removeListener('window:closeCancelled', listener);
+  },
+
   // Custom Window Controls
   minimize: () => ipcRenderer.send('window:minimize'),
   maximize: () => ipcRenderer.send('window:maximize'),

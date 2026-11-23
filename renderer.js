@@ -41,14 +41,27 @@ let tableContextCell = null;
 
 // Cross-mode edit history. Native textarea history does not include changes
 // made through toolbar/context-menu actions, so keep one document-level stack.
+// Each open tab owns its own stack; editorHistory always points at the active one.
 const MAX_HISTORY_ENTRIES = 200;
 const MAX_HISTORY_CHARS = 8_000_000;
 const MAX_HISTORY_STATE_CHARS = 4_000_000;
-const editorHistory = window.EditorHistory.createEditorHistory({
-  maxEntries: MAX_HISTORY_ENTRIES,
-  maxChars: MAX_HISTORY_CHARS,
-  maxStateChars: MAX_HISTORY_STATE_CHARS
-});
+function createDocumentHistory() {
+  return window.EditorHistory.createEditorHistory({
+    maxEntries: MAX_HISTORY_ENTRIES,
+    maxChars: MAX_HISTORY_CHARS,
+    maxStateChars: MAX_HISTORY_STATE_CHARS
+  });
+}
+let editorHistory = createDocumentHistory();
+
+// Open document tabs. The editor DOM is shared: the active tab's document lives
+// in the globals above (currentFilePath / originalContent / isModified and the
+// textarea), and every other tab keeps a snapshot until it is activated again.
+let docTabs = [];
+let activeDocTabId = null;
+let nextDocTabId = 1;
+let docTabsContainer, btnNewTab, tabContextMenu;
+let tabContextMenuTabId = null;
 let isRestoringHistory = false;
 const APP_ZOOM_STORAGE_KEY = 'app-zoom-percent';
 const APP_ZOOM_STEP = 10;
@@ -161,6 +174,10 @@ function initDOMReferences() {
   findCloseBtn = document.getElementById('find-close');
   // Editor context menu
   editorContextMenu = document.getElementById('editor-context-menu');
+  // Document tabs
+  docTabsContainer = document.getElementById('doc-tabs');
+  tabContextMenu = document.getElementById('tab-context-menu');
+  btnNewTab = document.getElementById('btn-new-tab');
 }
 
 const CONTEXT_MENU_VIEWPORT_PADDING = 8;
@@ -241,6 +258,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setupEventListeners();
   setupSidebarResizer();
   setupExternalFileOpenListener();
+  setupDocTabs();
   setViewMode('live');
 
   // Defer Lucide icon rendering and initial markdown parse to allow layout to paint instantly
@@ -339,8 +357,7 @@ function setupEventListeners() {
     }
   });
   markdownTextarea.addEventListener('input', () => {
-    isModified = true;
-    unsavedIndicator.style.display = 'inline-block';
+    setModified(true);
     updateStats();
     // Debounce markdown rendering to avoid blocking on rapid typing
     clearTimeout(renderTimer);
@@ -367,8 +384,7 @@ function setupEventListeners() {
     markdownTextarea.selectionEnd = newPos;
     markdownTextarea.focus();
     // Trigger update
-    isModified = true;
-    unsavedIndicator.style.display = 'inline-block';
+    setModified(true);
     updateStats();
     clearTimeout(renderTimer);
     renderTimer = setTimeout(() => {
@@ -378,12 +394,7 @@ function setupEventListeners() {
   });
 
   // Sidebar Tabs
-  tabFiles.addEventListener('click', () => {
-    tabFiles.classList.add('active');
-    tabOutline.classList.remove('active');
-    paneFiles.classList.add('active');
-    paneOutline.classList.remove('active');
-  });
+  tabFiles.addEventListener('click', showSidebarFilesPane);
 
   tabOutline.addEventListener('click', () => {
     tabOutline.classList.add('active');
@@ -606,11 +617,7 @@ function setupEventListeners() {
       if (val === basename) return true;
       const result = await window.electronAPI.renameItem(targetPath, val);
       if (result.success) {
-        if (targetPath === currentFilePath) {
-          currentFilePath = result.newPath;
-          currentFilename.innerText = val;
-          currentFilepathStatus.innerText = result.newPath;
-        }
+        remapDocTabPaths(targetPath, result.newPath);
         if (currentSidebarDir) await loadSidebarDirectory(currentSidebarDir);
         return true;
       } else {
@@ -633,36 +640,21 @@ function setupEventListeners() {
     const confirmDelete = await window.electronAPI.confirm(`Are you sure you want to delete ${label}?`);
     if (confirmDelete) {
       const errors = [];
-      // An unsaved new document already has a null path, so "no current path" is
-      // not evidence that this delete hit the open file — track it explicitly, or
-      // deleting an unrelated file wipes whatever the user was writing.
-      let deletedOpenFile = false;
+      const deletedPaths = [];
       for (const targetPath of targetPaths) {
         const result = await window.electronAPI.deleteItem(targetPath);
         if (result.success) {
-          if (targetPath === currentFilePath) {
-            currentFilePath = null;
-            deletedOpenFile = true;
-          }
+          deletedPaths.push(targetPath);
         } else {
           errors.push(`${targetPath}: ${result.error}`);
         }
       }
-      if (errors.length === 0) {
-        // newFile() may await an unsaved-changes prompt; without awaiting it the
-        // sidebar reloads behind the still-open dialog.
-        if (deletedOpenFile) {
-          // The file it would ask about no longer exists, and the delete cannot be
-          // taken back, so there is nothing for the user to decide. Left to ask,
-          // newFile() gave them a Cancel — and a null path turned Save into a Save
-          // As they could also cancel — and either answer made it return before
-          // resetting the editor, stranding isModified at true. Every file opened
-          // afterwards hit the unsaved prompt instead, with the caret stuck on its
-          // buttons, and nothing but a restart could clear it.
-          isModified = false;
-          await newFile();
-        }
-      } else {
+      // Tabs showing a deleted file (or a file inside a deleted folder) close
+      // without asking: the file is gone and the delete cannot be taken back, so
+      // an unsaved-changes prompt would only offer a Save As the user did not
+      // ask for. Untitled tabs never match, so unrelated drafts are untouched.
+      getDocTabsInsidePaths(deletedPaths).forEach(tab => removeDocTab(tab.id));
+      if (errors.length > 0) {
         await showAlert(`Some items could not be deleted:\n${errors.join('\n')}`);
       }
       selectedFileTreePaths.clear();
@@ -875,9 +867,6 @@ function setupExternalFileOpenListener() {
   window.electronAPI.onOpenFile(async (fileData) => {
     if (!fileData || !fileData.filePath || typeof fileData.content !== 'string') return;
 
-    const previousOffset = getActiveEditorOffset();
-    if (!await confirmFileTransition(previousOffset)) return;
-
     loadFile(fileData.filePath, fileData.content, fileData.fileName || fileData.filePath.split(/[/\\]/).pop());
     addRecentItem('file', fileData.filePath);
   });
@@ -983,6 +972,17 @@ function handleGlobalShortcuts(e) {
       setAppZoom(100);
       return;
     }
+  }
+
+  // Tab switching: Ctrl+Tab / Ctrl+Shift+Tab and Ctrl+PageDown / Ctrl+PageUp.
+  // Ctrl/Cmd+W is intercepted in the main process (the app menu would otherwise
+  // close the whole window) and arrives through onCloseActiveTab.
+  if (e.ctrlKey && !e.altKey && (e.key === 'Tab' || e.key === 'PageDown' || e.key === 'PageUp')) {
+    if (isModalOpen()) return;
+    e.preventDefault();
+    const backwards = e.key === 'PageUp' || (e.key === 'Tab' && e.shiftKey);
+    cycleDocTab(backwards ? -1 : 1);
+    return;
   }
 
   if ((e.ctrlKey || e.metaKey) && isEditorTarget && key === 'z') {
@@ -1411,8 +1411,7 @@ function restoreEditorState(state) {
   if (!state) return;
   isRestoringHistory = true;
   markdownTextarea.value = state.content;
-  isModified = state.content !== originalContent;
-  unsavedIndicator.style.display = isModified ? 'inline-block' : 'none';
+  setModified(state.content !== originalContent);
   updateStats();
   generateOutline();
 
@@ -1529,8 +1528,7 @@ function placeCaretInTableCell(cell) {
 function commitTableContextEdit(focusCell) {
   initTurndown();
   syncLiveContentToTextarea();
-  isModified = true;
-  unsavedIndicator.style.display = 'inline-block';
+  setModified(true);
   updateStats();
   generateOutline();
   tableContextCell = focusCell || null;
@@ -1838,8 +1836,7 @@ function replaceOne() {
   markdownTextarea.value = text.substring(0, m.start) + replaceWith + text.substring(m.end);
 
   // Trigger standard update
-  isModified = true;
-  unsavedIndicator.style.display = 'inline-block';
+  setModified(true);
   updateStats();
   clearTimeout(window._renderTimer);
   window._renderTimer = setTimeout(() => { renderMarkdown(); generateOutline(); }, 80);
@@ -1900,8 +1897,7 @@ function replaceAll() {
   const count = findMatches.length;
   markdownTextarea.value = markdownTextarea.value.replace(pattern, replaceWith);
 
-  isModified = true;
-  unsavedIndicator.style.display = 'inline-block';
+  setModified(true);
   updateStats();
   clearTimeout(window._renderTimer);
   window._renderTimer = setTimeout(() => { renderMarkdown(); generateOutline(); }, 80);
@@ -1933,8 +1929,7 @@ function commitLiveFormatting() {
   const caretOffset = getCaretCharOffset(previewContent);
   initTurndown();
   syncLiveContentToTextarea();
-  isModified = true;
-  unsavedIndicator.style.display = 'inline-block';
+  setModified(true);
   updateStats();
   generateOutline();
   if (currentViewMode !== 'live') renderMarkdown();
@@ -2060,8 +2055,7 @@ function clearFormattingUniversal() {
     ta.selectionStart = lineStart;
     ta.selectionEnd = lineStart + cleared.length;
     ta.focus();
-    isModified = true;
-    unsavedIndicator.style.display = 'inline-block';
+    setModified(true);
     updateStats();
     renderMarkdown();
     generateOutline();
@@ -2114,14 +2108,20 @@ function insertLinePrefix(prefix) {
   ta.selectionEnd   = lineStart + replacement.length;
 
   ta.focus();
-  isModified = true;
-  unsavedIndicator.style.display = 'inline-block';
+  setModified(true);
   updateStats();
   clearTimeout(window._renderTimer);
   window._renderTimer = setTimeout(() => { renderMarkdown(); generateOutline(); }, 80);
 }
 
 // --- Sidebar Collapse / Expand Toggle ---
+function showSidebarFilesPane() {
+  tabFiles.classList.add('active');
+  tabOutline.classList.remove('active');
+  paneFiles.classList.add('active');
+  paneOutline.classList.remove('active');
+}
+
 function toggleSidebar() {
   const isCollapsed = appSidebar.classList.toggle('collapsed');
   if (isCollapsed) {
@@ -2447,9 +2447,13 @@ async function openRecentItem(item) {
     return;
   }
 
-  const previousOffset = getActiveEditorOffset();
-  if (!await confirmFileTransition(previousOffset)) return;
+  const existingTab = getDocTabByPath(item.path);
+  if (existingTab) {
+    activateDocTab(existingTab.id);
+    return;
+  }
 
+  const previousOffset = getActiveEditorOffset();
   const readResult = await window.electronAPI.readFile(item.path);
   if (!readResult.success) {
     removeRecentItem(item.type, item.path);
@@ -2478,8 +2482,7 @@ function insertFormatting(prefix, suffix) {
   markdownTextarea.selectionEnd = start + prefix.length + selectedText.length;
 
   // Trigger update
-  isModified = true;
-  unsavedIndicator.style.display = 'inline-block';
+  setModified(true);
   updateStats();
   if (currentViewMode === 'live') {
     renderLiveEditMode();
@@ -2821,36 +2824,137 @@ function showUnsavedPrompt() {
   });
 }
 
-async function confirmFileTransition(previousOffset) {
-  if (!isModified) return true;
-  const choice = await showUnsavedPrompt();
-  if (choice === 'cancel') {
-    focusActiveEditor(previousOffset);
-    return false;
-  }
-  if (choice === 'save') {
-    const saved = await saveFile();
-    if (!saved) {
-      focusActiveEditor(previousOffset);
-      return false;
-    }
-  }
-  return true;
+// ============================================================
+// Document Tabs
+// ============================================================
+
+const OPEN_TABS_STORAGE_KEY = 'open-doc-tabs';
+const UNTITLED_BASE_NAME = 'Untitled';
+
+function getFileNameFromPath(filePath) {
+  return filePath.split(/[/\\]/).pop();
 }
 
-// 1. New File
-async function newFile() {
-  const previousOffset = getActiveEditorOffset();
-  if (!await confirmFileTransition(previousOffset)) return;
+function isSameOrInsidePath(candidate, basePath) {
+  if (!candidate || !basePath) return false;
+  return candidate === basePath ||
+    candidate.startsWith(`${basePath}/`) ||
+    candidate.startsWith(`${basePath}\\`);
+}
 
-  currentFilePath = null;
-  markdownTextarea.value = '';
-  resetEditorHistory();
-  originalContent = '';
-  isModified = false;
-  unsavedIndicator.style.display = 'none';
-  currentFilename.innerText = 'Untitled.md';
-  currentFilepathStatus.innerText = 'New File';
+function getNextUntitledName() {
+  const used = new Set(docTabs.filter(tab => !tab.filePath).map(tab => tab.fileName));
+  let name = `${UNTITLED_BASE_NAME}.md`;
+  for (let index = 2; used.has(name); index++) {
+    name = `${UNTITLED_BASE_NAME}-${index}.md`;
+  }
+  return name;
+}
+
+function createDocTab({ filePath = null, fileName = null, content = '' } = {}) {
+  return {
+    id: nextDocTabId++,
+    filePath,
+    fileName: fileName || (filePath ? getFileNameFromPath(filePath) : getNextUntitledName()),
+    content,
+    originalContent: content,
+    isModified: false,
+    history: createDocumentHistory(),
+    viewState: null
+  };
+}
+
+function getActiveDocTab() {
+  return docTabs.find(tab => tab.id === activeDocTabId) || null;
+}
+
+function getDocTabByPath(filePath) {
+  return filePath ? docTabs.find(tab => tab.filePath === filePath) || null : null;
+}
+
+// A blank, untouched untitled tab is a placeholder: opening a file replaces it
+// instead of leaving an empty "Untitled.md" tab behind.
+function isPlaceholderDocTab(tab) {
+  return Boolean(tab) && !tab.filePath && !tab.isModified && tab.content === '' &&
+    markdownTextarea.value === '' && tab.history.undoLength === 0;
+}
+
+function getModifiedDocTabCount() {
+  return docTabs.filter(tab => tab.isModified).length;
+}
+
+function setModified(value) {
+  isModified = Boolean(value);
+  unsavedIndicator.style.display = isModified ? 'inline-block' : 'none';
+  const tab = getActiveDocTab();
+  if (tab && tab.isModified !== isModified) {
+    tab.isModified = isModified;
+    updateDocTabElement(tab);
+    reportDirtyDocTabs();
+  }
+}
+
+function reportDirtyDocTabs() {
+  if (window.electronAPI && typeof window.electronAPI.setDirtyCount === 'function') {
+    window.electronAPI.setDirtyCount(getModifiedDocTabCount());
+  }
+}
+
+// Writes the live editor state back into the active tab's snapshot.
+function stashActiveDocTab() {
+  const tab = getActiveDocTab();
+  if (!tab) return;
+  flushPendingLiveDerivedUpdates();
+  const state = captureEditorState();
+  tab.filePath = currentFilePath;
+  tab.content = markdownTextarea.value;
+  tab.originalContent = originalContent;
+  tab.isModified = isModified;
+  tab.viewState = { ...state, viewMode: currentViewMode };
+}
+
+function updateActiveDocHeader() {
+  const tab = getActiveDocTab();
+  currentFilename.innerText = tab ? tab.fileName : 'Untitled.md';
+  currentFilepathStatus.innerText = currentFilePath || 'New File';
+}
+
+function updateSidebarActiveFile() {
+  document.querySelectorAll('.tree-node.file').forEach(node => {
+    node.classList.toggle('active', Boolean(currentFilePath) && node.getAttribute('data-path') === currentFilePath);
+  });
+}
+
+function resetFindStateForDocumentSwitch() {
+  findMatches = [];
+  findLiveRanges = [];
+  findCurrentIndex = -1;
+  findStartOffset = 0;
+  clearFindHighlight();
+  if (findCountSpan) {
+    findCountSpan.textContent = '';
+    findCountSpan.className = 'find-count';
+  }
+}
+
+// Loads a tab's snapshot into the shared editor and renders it.
+function activateDocTab(tabId, options = {}) {
+  const { focus = true } = options;
+  const target = docTabs.find(tab => tab.id === tabId);
+  if (!target) return false;
+  if (target.id !== activeDocTabId) stashActiveDocTab();
+
+  activeDocTabId = target.id;
+  currentFilePath = target.filePath;
+  originalContent = target.originalContent;
+  editorHistory = target.history;
+  breakHistoryCoalescing();
+  lastKnownLiveCaretOffset = target.viewState && target.viewState.liveOffset >= 0 ? target.viewState.liveOffset : 0;
+  markdownTextarea.value = target.content;
+  setModified(target.isModified);
+  updateActiveDocHeader();
+  updateSidebarActiveFile();
+  resetFindStateForDocumentSwitch();
 
   updateStats();
   if (currentViewMode === 'live') {
@@ -2859,14 +2963,521 @@ async function newFile() {
     renderMarkdown();
   }
   generateOutline();
-  focusActiveEditor(0);
+  renderDocTabs();
+  saveOpenDocTabs();
+
+  if (focus) {
+    const viewState = target.viewState;
+    if (!viewState) {
+      focusActiveEditor(0, { scrollTop: 0 });
+    } else {
+      const isLive = currentViewMode === 'live';
+      const sameFamily = (viewState.viewMode === 'live') === isLive;
+      const offset = isLive
+        ? (viewState.liveOffset >= 0 ? viewState.liveOffset : 0)
+        : Math.max(0, Math.min(viewState.selectionStart, target.content.length));
+      const scrollTop = sameFamily
+        ? (isLive ? viewState.liveScrollTop : viewState.textareaScrollTop)
+        : 0;
+      focusActiveEditor(offset, { scrollTop });
+    }
+  }
+  return true;
+}
+
+// Opens a document in a tab: focuses the existing tab for that path, reuses a
+// blank placeholder tab, or appends a new tab after the active one.
+function loadFile(filePath, content, fileName) {
+  const existing = getDocTabByPath(filePath);
+  if (existing) {
+    activateDocTab(existing.id);
+    return existing;
+  }
+
+  const active = getActiveDocTab();
+  const tab = createDocTab({ filePath, fileName: fileName || getFileNameFromPath(filePath), content });
+  if (isPlaceholderDocTab(active)) {
+    const index = docTabs.indexOf(active);
+    docTabs.splice(index, 1, tab);
+    activeDocTabId = null;
+  } else {
+    const index = active ? docTabs.indexOf(active) + 1 : docTabs.length;
+    docTabs.splice(index, 0, tab);
+  }
+  activateDocTab(tab.id);
+  return tab;
+}
+
+// 1. New File (opens a fresh untitled tab)
+async function newFile() {
+  const active = getActiveDocTab();
+  if (isPlaceholderDocTab(active)) {
+    focusActiveEditor(0);
+    return;
+  }
+  const tab = createDocTab();
+  const index = active ? docTabs.indexOf(active) + 1 : docTabs.length;
+  docTabs.splice(index, 0, tab);
+  activateDocTab(tab.id);
+}
+
+function removeDocTab(tabId) {
+  const index = docTabs.findIndex(tab => tab.id === tabId);
+  if (index === -1) return;
+  const wasActive = tabId === activeDocTabId;
+  docTabs.splice(index, 1);
+
+  if (docTabs.length === 0) {
+    activeDocTabId = null;
+    const tab = createDocTab();
+    docTabs.push(tab);
+    activateDocTab(tab.id);
+  } else if (wasActive) {
+    activeDocTabId = null;
+    activateDocTab(docTabs[Math.min(index, docTabs.length - 1)].id);
+  } else {
+    renderDocTabs();
+    saveOpenDocTabs();
+  }
+  reportDirtyDocTabs();
+}
+
+let isClosingDocTab = false;
+
+async function closeDocTab(tabId, options = {}) {
+  const { force = false } = options;
+  const tab = docTabs.find(item => item.id === tabId);
+  if (!tab || isClosingDocTab) return false;
+
+  if (!force && tab.isModified) {
+    isClosingDocTab = true;
+    try {
+      // The prompt and Save act on the active document, so show the tab first.
+      if (tab.id !== activeDocTabId) activateDocTab(tab.id);
+      const previousOffset = getActiveEditorOffset();
+      const choice = await showUnsavedPrompt();
+      if (choice === 'cancel') {
+        focusActiveEditor(previousOffset);
+        return false;
+      }
+      if (choice === 'save' && !await saveFile()) return false;
+    } finally {
+      isClosingDocTab = false;
+    }
+  }
+
+  removeDocTab(tab.id);
+  return true;
+}
+
+function closeActiveDocTab() {
+  if (isModalOpen()) return;
+  if (activeDocTabId !== null) closeDocTab(activeDocTabId);
+}
+
+// Closes several tabs in order. Each modified tab asks on its own, and Cancel
+// stops the whole batch, leaving the remaining tabs open.
+async function closeDocTabs(tabIds, options = {}) {
+  const { keepActiveId = null } = options;
+  for (const tabId of tabIds) {
+    if (!docTabs.some(tab => tab.id === tabId)) continue;
+    const closed = await closeDocTab(tabId);
+    if (!closed) return false;
+  }
+  if (keepActiveId !== null && keepActiveId !== activeDocTabId && docTabs.some(tab => tab.id === keepActiveId)) {
+    activateDocTab(keepActiveId);
+  }
+  return true;
+}
+
+function getTabCloseGroups(tabId) {
+  const index = docTabs.findIndex(tab => tab.id === tabId);
+  return {
+    others: docTabs.filter(tab => tab.id !== tabId).map(tab => tab.id),
+    right: index === -1 ? [] : docTabs.slice(index + 1).map(tab => tab.id),
+    saved: docTabs.filter(tab => !tab.isModified).map(tab => tab.id),
+    all: docTabs.map(tab => tab.id)
+  };
+}
+
+// The sidebar can only reveal a file that lives under the folder it shows.
+function canRevealInSidebar(filePath) {
+  return Boolean(filePath && currentSidebarDir && filePath !== currentSidebarDir &&
+    isSameOrInsidePath(filePath, currentSidebarDir));
+}
+
+async function revealFileInSidebar(filePath) {
+  if (!canRevealInSidebar(filePath)) return;
+  // Expand every folder between the opened root and the file.
+  const relative = filePath.slice(currentSidebarDir.length);
+  const separator = filePath[currentSidebarDir.length];
+  const segments = relative.split(/[/\\]/).filter(Boolean);
+  let dirPath = currentSidebarDir;
+  segments.slice(0, -1).forEach(segment => {
+    dirPath = `${dirPath}${separator}${segment}`;
+    openDirectories.add(dirPath);
+  });
+
+  if (appSidebar.classList.contains('collapsed')) toggleSidebar();
+  showSidebarFilesPane();
+  await loadSidebarDirectory(currentSidebarDir);
+
+  const node = Array.from(dirTree.querySelectorAll('.tree-node.file'))
+    .find(item => item.getAttribute('data-path') === filePath);
+  if (!node) return;
+  node.scrollIntoView({ block: 'center' });
+  node.classList.remove('reveal-flash');
+  void node.offsetWidth;
+  node.classList.add('reveal-flash');
+}
+
+function hideTabContextMenu() {
+  if (!tabContextMenu) return;
+  tabContextMenu.style.display = 'none';
+  tabContextMenuTabId = null;
+}
+
+function showTabContextMenu(tabId, clientX, clientY) {
+  const tab = docTabs.find(item => item.id === tabId);
+  if (!tab || !tabContextMenu) return;
+  if (contextMenu) contextMenu.style.display = 'none';
+  if (editorContextMenu) editorContextMenu.style.display = 'none';
+
+  tabContextMenuTabId = tabId;
+  const groups = getTabCloseGroups(tabId);
+  const setDisabled = (id, disabled) => {
+    const button = document.getElementById(id);
+    if (button) button.disabled = disabled;
+  };
+  setDisabled('tctx-close-others', groups.others.length === 0);
+  setDisabled('tctx-close-right', groups.right.length === 0);
+  setDisabled('tctx-close-saved', groups.saved.length === 0);
+  setDisabled('tctx-copy-path', !tab.filePath);
+  setDisabled('tctx-show-in-folder', !tab.filePath);
+  setDisabled('tctx-reveal-sidebar', !canRevealInSidebar(tab.filePath));
+  showContextMenuAt(tabContextMenu, clientX, clientY);
+}
+
+async function runTabContextAction(action) {
+  const tabId = tabContextMenuTabId;
+  hideTabContextMenu();
+  const tab = docTabs.find(item => item.id === tabId);
+  if (!tab) return;
+  const groups = getTabCloseGroups(tabId);
+
+  switch (action) {
+    case 'close':
+      await closeDocTab(tabId);
+      break;
+    case 'close-others':
+      await closeDocTabs(groups.others, { keepActiveId: tabId });
+      break;
+    case 'close-right':
+      await closeDocTabs(groups.right, { keepActiveId: tabId });
+      break;
+    case 'close-saved':
+      await closeDocTabs(groups.saved);
+      break;
+    case 'close-all':
+      await closeDocTabs(groups.all);
+      break;
+    case 'copy-path':
+      if (tab.filePath && window.electronAPI.copyText) window.electronAPI.copyText(tab.filePath);
+      focusActiveEditor();
+      break;
+    case 'show-in-folder':
+      if (tab.filePath) {
+        const result = await window.electronAPI.showItemInFolder(tab.filePath);
+        if (!result.success) await showAlert(`Error showing item: ${result.error}`);
+      }
+      break;
+    case 'reveal-sidebar':
+      await revealFileInSidebar(tab.filePath);
+      break;
+    default:
+      break;
+  }
+}
+
+function setupTabContextMenu() {
+  if (!tabContextMenu) return;
+  // Keep the editor caret where it is while using the menu.
+  tabContextMenu.addEventListener('mousedown', (e) => e.preventDefault());
+  [
+    ['tctx-close', 'close'],
+    ['tctx-close-others', 'close-others'],
+    ['tctx-close-right', 'close-right'],
+    ['tctx-close-saved', 'close-saved'],
+    ['tctx-close-all', 'close-all'],
+    ['tctx-copy-path', 'copy-path'],
+    ['tctx-show-in-folder', 'show-in-folder'],
+    ['tctx-reveal-sidebar', 'reveal-sidebar']
+  ].forEach(([id, action]) => {
+    const button = document.getElementById(id);
+    if (button) button.addEventListener('click', () => runTabContextAction(action));
+  });
+  document.addEventListener('click', (e) => {
+    if (!tabContextMenu.contains(e.target)) hideTabContextMenu();
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && tabContextMenu.style.display !== 'none') hideTabContextMenu();
+  });
+  window.addEventListener('blur', hideTabContextMenu);
+  window.addEventListener('resize', hideTabContextMenu);
+  if (docTabsContainer) docTabsContainer.addEventListener('scroll', hideTabContextMenu, { passive: true });
+}
+
+function cycleDocTab(step) {
+  if (docTabs.length < 2) return;
+  const index = docTabs.findIndex(tab => tab.id === activeDocTabId);
+  const nextIndex = (index + step + docTabs.length) % docTabs.length;
+  activateDocTab(docTabs[nextIndex].id);
+}
+
+// Keeps open tabs pointing at files that were renamed or moved on disk.
+function remapDocTabPaths(oldPath, newPath) {
+  let changed = false;
+  docTabs.forEach(tab => {
+    if (!isSameOrInsidePath(tab.filePath, oldPath)) return;
+    tab.filePath = newPath + tab.filePath.slice(oldPath.length);
+    tab.fileName = getFileNameFromPath(tab.filePath);
+    if (tab.id === activeDocTabId) currentFilePath = tab.filePath;
+    changed = true;
+  });
+  if (!changed) return;
+  updateActiveDocHeader();
+  renderDocTabs();
+  saveOpenDocTabs();
+}
+
+function getDocTabsInsidePaths(paths) {
+  return docTabs.filter(tab => paths.some(itemPath => isSameOrInsidePath(tab.filePath, itemPath)));
+}
+
+function updateDocTabElement(tab) {
+  if (!docTabsContainer) return;
+  const element = docTabsContainer.querySelector(`[data-tab-id="${tab.id}"]`);
+  if (!element) return;
+  element.classList.toggle('modified', tab.isModified);
+  element.classList.toggle('active', tab.id === activeDocTabId);
+  element.title = tab.filePath || tab.fileName;
+  const title = element.querySelector('.doc-tab-title');
+  if (title) title.textContent = tab.fileName;
+  const closeButton = element.querySelector('.doc-tab-close');
+  if (closeButton) closeButton.title = tab.isModified ? '未保存 · 关闭 (Ctrl+W)' : '关闭 (Ctrl+W)';
+}
+
+let draggedDocTabId = null;
+
+function clearDocTabDropMarkers() {
+  docTabsContainer.querySelectorAll('.drop-before, .drop-after').forEach(el => {
+    el.classList.remove('drop-before', 'drop-after');
+  });
+}
+
+function createDocTabElement(tab) {
+  const element = document.createElement('div');
+  element.className = 'doc-tab';
+  element.dataset.tabId = String(tab.id);
+  element.setAttribute('role', 'tab');
+  element.draggable = true;
+
+  const title = document.createElement('span');
+  title.className = 'doc-tab-title';
+  element.appendChild(title);
+
+  const closeButton = document.createElement('button');
+  closeButton.type = 'button';
+  closeButton.className = 'doc-tab-close';
+  closeButton.textContent = '×';
+  closeButton.setAttribute('aria-label', '关闭标签页');
+  element.appendChild(closeButton);
+
+  // Keep the editor caret where it is while clicking tab chrome.
+  element.addEventListener('mousedown', (e) => {
+    if (e.button === 1 || e.button === 2) e.preventDefault();
+  });
+  element.addEventListener('click', (e) => {
+    if (e.target.closest('.doc-tab-close')) {
+      e.stopPropagation();
+      closeDocTab(tab.id);
+      return;
+    }
+    if (tab.id !== activeDocTabId) activateDocTab(tab.id);
+  });
+  element.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    showTabContextMenu(tab.id, e.clientX, e.clientY);
+  });
+  element.addEventListener('auxclick', (e) => {
+    if (e.button !== 1) return;
+    e.preventDefault();
+    closeDocTab(tab.id);
+  });
+
+  element.addEventListener('dragstart', (e) => {
+    draggedDocTabId = tab.id;
+    element.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('application/x-doc-tab', String(tab.id));
+  });
+  element.addEventListener('dragend', () => {
+    draggedDocTabId = null;
+    element.classList.remove('dragging');
+    clearDocTabDropMarkers();
+  });
+  element.addEventListener('dragover', (e) => {
+    if (draggedDocTabId === null || draggedDocTabId === tab.id) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const rect = element.getBoundingClientRect();
+    const after = e.clientX > rect.left + rect.width / 2;
+    clearDocTabDropMarkers();
+    element.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  element.addEventListener('dragleave', () => {
+    element.classList.remove('drop-before', 'drop-after');
+  });
+  element.addEventListener('drop', (e) => {
+    if (draggedDocTabId === null || draggedDocTabId === tab.id) return;
+    e.preventDefault();
+    const rect = element.getBoundingClientRect();
+    const after = e.clientX > rect.left + rect.width / 2;
+    const moving = docTabs.find(item => item.id === draggedDocTabId);
+    clearDocTabDropMarkers();
+    if (!moving) return;
+    docTabs.splice(docTabs.indexOf(moving), 1);
+    const targetIndex = docTabs.indexOf(tab) + (after ? 1 : 0);
+    docTabs.splice(targetIndex, 0, moving);
+    renderDocTabs();
+    saveOpenDocTabs();
+  });
+
+  return element;
+}
+
+function renderDocTabs() {
+  if (!docTabsContainer) return;
+  const fragment = document.createDocumentFragment();
+  docTabs.forEach(tab => {
+    const element = createDocTabElement(tab);
+    fragment.appendChild(element);
+  });
+  docTabsContainer.replaceChildren(fragment);
+  docTabs.forEach(updateDocTabElement);
+
+  const activeElement = docTabsContainer.querySelector('.doc-tab.active');
+  if (activeElement && typeof activeElement.scrollIntoView === 'function') {
+    activeElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+let isRestoringDocTabs = false;
+
+function saveOpenDocTabs() {
+  if (isRestoringDocTabs) return;
+  const paths = docTabs.filter(tab => tab.filePath).map(tab => tab.filePath);
+  const active = getActiveDocTab();
+  try {
+    localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify({
+      paths,
+      activePath: active && active.filePath ? active.filePath : null
+    }));
+  } catch {
+    // Storage is a convenience; a full or unavailable store must not break editing.
+  }
+}
+
+function readSavedDocTabs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(OPEN_TABS_STORAGE_KEY) || 'null');
+    if (!saved || !Array.isArray(saved.paths)) return null;
+    return {
+      paths: saved.paths.filter(item => typeof item === 'string' && item),
+      activePath: typeof saved.activePath === 'string' ? saved.activePath : null
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Reopens the files that were open last session, in their saved order. A file
+// opened meanwhile (e.g. double-clicked in Finder) keeps the focus.
+async function restoreOpenDocTabs() {
+  const saved = readSavedDocTabs();
+  if (!saved || saved.paths.length === 0) return;
+  const focusTabIdBefore = activeDocTabId;
+  const placeholder = getActiveDocTab();
+
+  isRestoringDocTabs = true;
+  const restored = [];
+  try {
+    for (const filePath of saved.paths) {
+      if (getDocTabByPath(filePath)) continue;
+      const result = await window.electronAPI.readFile(filePath);
+      if (!result || !result.success) continue;
+      restored.push(createDocTab({ filePath, fileName: result.fileName || getFileNameFromPath(filePath), content: result.content }));
+    }
+  } finally {
+    isRestoringDocTabs = false;
+  }
+  if (restored.length === 0) {
+    saveOpenDocTabs();
+    return;
+  }
+
+  const userOpenedSomething = activeDocTabId !== focusTabIdBefore || !isPlaceholderDocTab(getActiveDocTab());
+  if (!userOpenedSomething && isPlaceholderDocTab(placeholder)) {
+    docTabs.splice(docTabs.indexOf(placeholder), 1, ...restored);
+    activeDocTabId = null;
+    const activeTab = restored.find(tab => tab.filePath === saved.activePath) || restored[0];
+    activateDocTab(activeTab.id);
+    return;
+  }
+
+  docTabs.unshift(...restored);
+  renderDocTabs();
+  saveOpenDocTabs();
+}
+
+function setupDocTabs() {
+  if (docTabs.length === 0) {
+    const tab = createDocTab({ content: markdownTextarea.value });
+    docTabs.push(tab);
+    activeDocTabId = tab.id;
+    renderDocTabs();
+  }
+
+  if (btnNewTab) btnNewTab.addEventListener('click', () => newFile());
+  setupTabContextMenu();
+  if (docTabsContainer) {
+    docTabsContainer.addEventListener('dblclick', (e) => {
+      if (e.target === docTabsContainer) newFile();
+    });
+    // Vertical wheel scrolls the tab strip sideways when tabs overflow.
+    docTabsContainer.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        docTabsContainer.scrollLeft += e.deltaY;
+      }
+    }, { passive: true });
+  }
+
+  if (window.electronAPI) {
+    if (typeof window.electronAPI.onCloseActiveTab === 'function') {
+      window.electronAPI.onCloseActiveTab(() => closeActiveDocTab());
+    }
+    if (typeof window.electronAPI.onCloseCancelled === 'function') {
+      window.electronAPI.onCloseCancelled(() => focusActiveEditor());
+    }
+  }
+
+  restoreOpenDocTabs();
 }
 
 // 2. Open File
 async function openFile() {
   const previousOffset = getActiveEditorOffset();
-  if (!await confirmFileTransition(previousOffset)) return;
-
   const fileData = await window.electronAPI.openFile();
   if (fileData) {
     loadFile(fileData.filePath, fileData.content, fileData.fileName);
@@ -2876,92 +3487,82 @@ async function openFile() {
   }
 }
 
-function loadFile(filePath, content, fileName) {
-  currentFilePath = filePath;
-  markdownTextarea.value = content;
-  resetEditorHistory();
-  originalContent = content;
-  isModified = false;
-  unsavedIndicator.style.display = 'none';
-
-  currentFilename.innerText = fileName;
-  currentFilepathStatus.innerText = filePath;
-
-  // Highlight active file in sidebar if it exists
-  document.querySelectorAll('.tree-node.file').forEach(node => {
-    if (node.getAttribute('data-path') === filePath) {
-      node.classList.add('active');
-    } else {
-      node.classList.remove('active');
-    }
-  });
-
-  updateStats();
-  if (currentViewMode === 'live') {
-    renderLiveEditMode();
-  } else {
-    renderMarkdown();
+// 3. Save File
+// Marks a tab saved. The write is async, so the user may have switched to
+// another tab meanwhile — then only that tab's snapshot is updated.
+function markDocTabSaved(tab, content, newPath = null) {
+  if (!tab) return;
+  if (newPath) {
+    tab.filePath = newPath;
+    tab.fileName = getFileNameFromPath(newPath);
   }
-  generateOutline();
-  focusActiveEditor(0);
+  tab.originalContent = content;
+
+  if (tab.id === activeDocTabId) {
+    if (newPath) currentFilePath = newPath;
+    originalContent = content;
+    setModified(markdownTextarea.value !== content);
+    updateActiveDocHeader();
+    updateSidebarActiveFile();
+  } else {
+    tab.isModified = tab.content !== content;
+    reportDirtyDocTabs();
+  }
+  updateDocTabElement(tab);
+  if (newPath) saveOpenDocTabs();
 }
 
-// 3. Save File
 async function saveFile() {
   if (currentViewMode === 'live') {
     initTurndown();
     syncLiveContentToTextarea();
   }
 
+  const tab = getActiveDocTab();
   const content = markdownTextarea.value;
   const previousOffset = getActiveEditorOffset();
+  const refocus = () => {
+    if (!tab || tab.id === activeDocTabId) focusActiveEditor(previousOffset);
+  };
 
   if (currentFilePath) {
     const result = await window.electronAPI.writeFile(currentFilePath, content);
     if (result.success) {
-      originalContent = content;
-      isModified = false;
-      unsavedIndicator.style.display = 'none';
-      focusActiveEditor(previousOffset);
+      markDocTabSaved(tab, content);
+      refocus();
       return true;
-    } else {
-      await showAlert(`Error saving file: ${result.error}`);
-      focusActiveEditor(previousOffset);
-      return false;
     }
-  } else {
-    // Save As
-    const newPath = await window.electronAPI.saveFileAs();
-    if (newPath) {
-      const result = await window.electronAPI.writeFile(newPath, content);
-      if (result.success) {
-        currentFilePath = newPath;
-        originalContent = content;
-        isModified = false;
-        unsavedIndicator.style.display = 'none';
-
-        // Extract filename
-        const parts = newPath.split(/[/\\]/);
-        const fileName = parts[parts.length - 1];
-        currentFilename.innerText = fileName;
-        currentFilepathStatus.innerText = newPath;
-
-        // If sidebar directory is open, refresh it to include the new file
-        if (currentSidebarDir) {
-          loadSidebarDirectory(currentSidebarDir);
-        }
-        focusActiveEditor(previousOffset);
-        return true;
-      } else {
-        await showAlert(`Error saving file: ${result.error}`);
-        focusActiveEditor(previousOffset);
-        return false;
-      }
-    } else {
-      focusActiveEditor(previousOffset);
-      return false;
-    }
+    await showAlert(`Error saving file: ${result.error}`);
+    refocus();
+    return false;
   }
+
+  // Save As
+  const newPath = await window.electronAPI.saveFileAs(tab ? tab.fileName : undefined);
+  if (!newPath) {
+    refocus();
+    return false;
+  }
+
+  const duplicate = getDocTabByPath(newPath);
+  const result = await window.electronAPI.writeFile(newPath, content);
+  if (!result.success) {
+    await showAlert(`Error saving file: ${result.error}`);
+    refocus();
+    return false;
+  }
+
+  // Another tab still showing the old contents of the overwritten file would
+  // write them back on its next save, so it gives way to this one.
+  if (duplicate && duplicate !== tab) removeDocTab(duplicate.id);
+  markDocTabSaved(tab, content, newPath);
+
+  // If sidebar directory is open, refresh it to include the new file
+  if (currentSidebarDir) {
+    loadSidebarDirectory(currentSidebarDir);
+  }
+  refocus();
+  return true;
 }
 
 // 4. Open Folder / Sidebar Directory View
@@ -3101,9 +3702,13 @@ function updateFileTreeSelection(filePath, event) {
 }
 
 async function openSidebarFile(filePath) {
-  const previousOffset = getActiveEditorOffset();
-  if (!await confirmFileTransition(previousOffset)) return false;
+  const existingTab = getDocTabByPath(filePath);
+  if (existingTab) {
+    activateDocTab(existingTab.id);
+    return true;
+  }
 
+  const previousOffset = getActiveEditorOffset();
   const readResult = await window.electronAPI.readFile(filePath);
   if (readResult.success) {
     loadFile(filePath, readResult.content, readResult.fileName || filePath.split(/[/\\]/).pop());
@@ -3307,10 +3912,7 @@ function renderDirectoryTree(files, container, depth = 0) {
           const result = await window.electronAPI.moveItems(srcPaths, destDir);
           if (result.moved && result.moved.length > 0) {
             result.moved.forEach((movedItem) => {
-              if (movedItem.oldPath === currentFilePath) {
-                currentFilePath = movedItem.newPath;
-                currentFilepathStatus.innerText = movedItem.newPath;
-              }
+              remapDocTabPaths(movedItem.oldPath, movedItem.newPath);
             });
             selectedFileTreePaths = new Set(result.moved.map((movedItem) => movedItem.newPath));
             lastSelectedFilePath = result.moved.at(-1).newPath;
@@ -3996,8 +4598,7 @@ function syncLiveContentToTextarea() {
 
   if (markdownTextarea.value !== markdown) {
     markdownTextarea.value = markdown;
-    isModified = true;
-    unsavedIndicator.style.display = 'inline-block';
+    setModified(true);
     scheduleLiveDerivedUpdates();
   }
 }
