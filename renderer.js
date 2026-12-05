@@ -784,6 +784,8 @@ function setupEventListeners() {
   }
   markdownTextarea.addEventListener('contextmenu', showEditorContextMenu);
   previewContent.addEventListener('contextmenu', showEditorContextMenu);
+  previewContent.addEventListener('mousedown', handleTaskCheckboxMouseDown);
+  previewContent.addEventListener('click', handleTaskCheckboxClick);
 
   // Keep the caret where the user right-clicked: without this the mousedown moves
   // focus off the editor, live mode re-renders on blur, and the saved selection
@@ -819,6 +821,7 @@ function setupEventListeners() {
     ['ectx-table',         () => insertFormattingUniversal('\n| Header 1 | Header 2 |\n| --- | --- |\n| Cell 1 | Cell 2 |\n', '')],
     ['ectx-ul',            () => insertLinePrefixUniversal('- ')],
     ['ectx-ol',            () => insertLinePrefixUniversal('1. ')],
+    ['ectx-task',          insertTaskListUniversal],
     ['ectx-hr',            () => insertFormattingUniversal('\n\n---\n\n', '')],
     ['ectx-table-row-above', () => editTableAtContext('insert-row-above')],
     ['ectx-table-row-below', () => editTableAtContext('insert-row-below')],
@@ -2031,6 +2034,355 @@ function insertLinePrefixUniversal(prefix) {
   commitLiveFormatting();
 }
 
+// ============================================================
+// Task lists (to-dos)
+// ============================================================
+// Quote markers and indentation stay in front of the inserted "- [ ] ", and an
+// existing list or heading marker is replaced rather than nested inside it.
+const TASK_SOURCE_LINE = /^([ \t]*(?:>[ \t]?)*[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)\[([ xX])\](?=[ \t]|$)/;
+const TASK_SOURCE_LINE_WITH_GAP = /^([ \t]*(?:>[ \t]?)*[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)\[[ xX]\](?:[ \t]+|$)/;
+const LINE_BLOCK_MARKER = /^([ \t]*(?:>[ \t]?)*[ \t]*)(?:#{1,6}[ \t]+|(?:[-+*]|\d{1,9}[.)])[ \t]+)?/;
+const TASK_SOURCE_FENCE = /^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})/;
+
+// Where each to-do's state character sits in the source, in document order.
+// Fenced code is skipped: a "- [ ]" there is shown as code, not as a box.
+function findTaskMarkersInSource(text) {
+  const markers = [];
+  let openFence = null;
+  let offset = 0;
+  for (const line of text.split('\n')) {
+    const fence = TASK_SOURCE_FENCE.exec(line);
+    if (fence) {
+      const marker = fence[1][0];
+      if (openFence === null) openFence = marker;
+      else if (openFence === marker) openFence = null;
+    } else if (openFence === null) {
+      const match = TASK_SOURCE_LINE.exec(line);
+      if (match) markers.push({ index: offset + match[1].length + 1, checked: match[2] !== ' ' });
+    }
+    offset += line.length + 1;
+  }
+  return markers;
+}
+
+function getTaskCheckboxFromTarget(target) {
+  const box = target && typeof target.closest === 'function'
+    ? target.closest('input[type="checkbox"]')
+    : null;
+  return box && previewContent.contains(box) && box.closest('li') ? box : null;
+}
+
+// The box sits inside the editable document in live mode. Letting the press
+// through would move the caret (and focus) before the click lands, and leaving
+// the previous block re-renders it under the pointer.
+function handleTaskCheckboxMouseDown(e) {
+  if (e.button !== 0 || !getTaskCheckboxFromTarget(e.target)) return;
+  e.preventDefault();
+}
+
+// The Markdown source is the document, so a click edits the source and the box
+// follows it. The browser's own toggle is cancelled either way: in preview it
+// would only change the screen, and in live mode a box whose state the user has
+// changed stops following its checked attribute, which is what gets saved.
+function handleTaskCheckboxClick(e) {
+  const box = getTaskCheckboxFromTarget(e.target);
+  if (!box) return;
+  e.preventDefault();
+  if (currentViewMode === 'live') toggleLiveTaskCheckbox(box);
+  else toggleRenderedTaskCheckbox(box);
+}
+
+function createTaskCheckbox(checked = false) {
+  const box = document.createElement('input');
+  box.setAttribute('type', 'checkbox');
+  box.className = 'task-list-checkbox';
+  if (checked) box.setAttribute('checked', '');
+  return box;
+}
+
+function toggleLiveTaskCheckbox(box) {
+  breakHistoryCoalescing();
+  recordEditorState();
+  // A new element rather than the old one with its attribute flipped: the
+  // cancelled click restores the old box's state after this handler returns.
+  const replacement = createTaskCheckbox(!box.hasAttribute('checked'));
+  box.replaceWith(replacement);
+  syncLiveContentToTextarea();
+  breakHistoryCoalescing();
+}
+
+// Preview and split render the source read-only, so the Nth box is mapped onto
+// the Nth to-do in the source. That holds only while both agree on how many
+// there are; when they do not (a box written as raw HTML, say) the click is
+// ignored rather than ticking some other line.
+function toggleRenderedTaskCheckbox(box) {
+  const boxes = Array.from(previewContent.querySelectorAll('li input[type="checkbox"]'));
+  const markers = findTaskMarkersInSource(markdownTextarea.value);
+  const position = boxes.indexOf(box);
+  if (position < 0 || boxes.length !== markers.length) return;
+  const marker = markers[position];
+  if (marker.checked !== box.hasAttribute('checked')) return;
+
+  breakHistoryCoalescing();
+  recordEditorState();
+  const ta = markdownTextarea;
+  const { selectionStart, selectionEnd, value } = ta;
+  ta.value = value.slice(0, marker.index) + (marker.checked ? ' ' : 'x') + value.slice(marker.index + 1);
+  ta.selectionStart = selectionStart;
+  ta.selectionEnd = selectionEnd;
+  breakHistoryCoalescing();
+
+  const scrollTop = previewContainer.scrollTop;
+  setModified(true);
+  updateStats();
+  renderMarkdown();
+  generateOutline();
+  previewContainer.scrollTop = scrollTop;
+}
+
+function insertTaskListUniversal() {
+  if (!savedLiveSelection) {
+    restoreSavedTextareaSelection();
+    insertTaskList();
+    savedTextareaSelection = null;
+    return;
+  }
+  const range = restoreSavedLiveSelection();
+  if (range) insertLiveTaskList(range);
+}
+
+// Every selected line becomes a to-do; when they all already are, the boxes are
+// taken off again and the lines stay a plain list, like the other line toggles.
+function insertTaskList() {
+  const ta = markdownTextarea;
+  recordEditorState();
+  const { selectionStart: start, selectionEnd: end, value: text } = ta;
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+  // A selection that ends at the start of a line does not take that line in.
+  const lastLineEnd = end > start && text[end - 1] === '\n' ? end - 1 : end;
+  let lineEnd = text.indexOf('\n', lastLineEnd);
+  if (lineEnd === -1) lineEnd = text.length;
+
+  const lines = text.substring(lineStart, lineEnd).split('\n');
+  const contentLines = lines.filter((line) => line.trim() !== '');
+  const allTasks = contentLines.length > 0 && contentLines.every((line) => TASK_SOURCE_LINE.test(line));
+
+  const newLines = lines.map((line) => {
+    if (allTasks) return line.replace(TASK_SOURCE_LINE_WITH_GAP, '$1');
+    // Blank lines inside a multi-line selection separate things; only a lone
+    // blank line is turned into a to-do waiting to be filled in.
+    if (line.trim() === '' && lines.length > 1) return line;
+    if (TASK_SOURCE_LINE.test(line)) return line;
+    return line.replace(LINE_BLOCK_MARKER, '$1- [ ] ');
+  });
+
+  const replacement = newLines.join('\n');
+  ta.value = text.substring(0, lineStart) + replacement + text.substring(lineEnd);
+  if (lines.length === 1 && lines[0].trim() === '' && !allTasks) {
+    ta.selectionStart = ta.selectionEnd = lineStart + replacement.length;
+  } else {
+    ta.selectionStart = lineStart;
+    ta.selectionEnd = lineStart + replacement.length;
+  }
+
+  ta.focus();
+  setModified(true);
+  updateStats();
+  clearTimeout(window._renderTimer);
+  window._renderTimer = setTimeout(() => { renderMarkdown(); generateOutline(); }, 80);
+}
+
+// The box of a to-do item, or null for a plain item. In a loose list marked
+// puts the box inside the item's first paragraph.
+function getTaskItemCheckbox(item) {
+  for (const child of item.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim()) continue;
+    if (child.nodeName === 'INPUT') {
+      return String(child.getAttribute('type') || '').toLowerCase() === 'checkbox' ? child : null;
+    }
+    if (child.nodeName === 'P' && item.nodeName === 'LI') return getTaskItemCheckbox(child);
+    return null;
+  }
+  return null;
+}
+
+function addTaskCheckboxToItem(item) {
+  const first = item.firstElementChild;
+  const host = first && first.nodeName === 'P' && first === item.firstChild ? first : item;
+  host.insertBefore(document.createTextNode(' '), host.firstChild);
+  host.insertBefore(createTaskCheckbox(), host.firstChild);
+  if (!(host.textContent || '').trim() && !host.querySelector('br, img')) {
+    host.appendChild(document.createElement('br'));
+  }
+}
+
+function removeTaskCheckboxFromItem(item) {
+  const box = getTaskItemCheckbox(item);
+  if (!box) return;
+  const next = box.nextSibling;
+  if (next && next.nodeType === Node.TEXT_NODE) {
+    next.nodeValue = next.nodeValue.replace(/^\s+/, '');
+    if (!next.nodeValue) next.remove();
+  }
+  box.remove();
+}
+
+// A paragraph shows each soft line break as its own line, so each of those
+// lines becomes a to-do of its own. A quote is split by its paragraphs.
+function splitLiveBlockIntoLines(block) {
+  if (block.nodeName === 'BLOCKQUOTE') {
+    return Array.from(block.children).flatMap(splitLiveBlockIntoLines);
+  }
+  const lines = [[]];
+  Array.from(block.childNodes).forEach((node) => {
+    if (node.nodeName === 'BR') lines.push([]);
+    else lines[lines.length - 1].push(node);
+  });
+  return lines;
+}
+
+function isBlankLiveLine(nodes) {
+  return nodes.every((node) => node.nodeType === Node.TEXT_NODE
+    ? !node.nodeValue.replace(/ /g, ' ').trim()
+    : false);
+}
+
+function createLiveTaskItem(nodes) {
+  const item = document.createElement('li');
+  nodes.forEach((node) => item.appendChild(node));
+  // Leading whitespace from the source line would otherwise sit between the box
+  // and the text, doubling the gap.
+  const first = item.firstChild;
+  if (first && first.nodeType === Node.TEXT_NODE) {
+    first.nodeValue = first.nodeValue.replace(/^[\s ]+/, '');
+    if (!first.nodeValue) first.remove();
+  }
+  addTaskCheckboxToItem(item);
+  return item;
+}
+
+const LIVE_TASK_CONVERTIBLE = /^(?:P|DIV|H[1-6]|BLOCKQUOTE|UL|OL)$/;
+
+function insertLiveTaskList(range) {
+  let blocks = Array.from(previewContent.children).filter((block) => range.intersectsNode(block));
+  // A selection that ends at the very start of a block does not take it in.
+  if (blocks.length > 1 && !range.collapsed && range.endOffset === 0) {
+    const last = blocks[blocks.length - 1];
+    if (last.contains(range.endContainer) && !last.contains(range.startContainer)) blocks.pop();
+  }
+  if (blocks.length === 0) {
+    const block = getLiveSelectionBlock(range);
+    if (block) blocks = [block];
+  }
+  blocks = blocks.filter((block) => LIVE_TASK_CONVERTIBLE.test(block.nodeName));
+  if (blocks.length === 0) return;
+
+  recordEditorState();
+  const isList = (block) => block.nodeName === 'UL' || block.nodeName === 'OL';
+  const itemsOf = (list) => Array.from(list.children).filter((child) => child.nodeName === 'LI');
+  const allTasks = blocks.every((block) => isList(block) &&
+    itemsOf(block).every((item) => getTaskItemCheckbox(item)));
+
+  let caretItem = null;
+  if (allTasks) {
+    blocks.forEach((list) => itemsOf(list).forEach(removeTaskCheckboxFromItem));
+  } else {
+    // Lines converted from neighbouring blocks share one list, so a run of
+    // paragraphs becomes a single to-do list rather than one list per line.
+    let pendingList = null;
+    const multipleBlocks = blocks.length > 1;
+    blocks.forEach((block) => {
+      if (isList(block)) {
+        itemsOf(block).forEach((item) => {
+          if (!getTaskItemCheckbox(item)) addTaskCheckboxToItem(item);
+          caretItem = item;
+        });
+        pendingList = null;
+        return;
+      }
+      const lines = splitLiveBlockIntoLines(block);
+      const contentLines = lines.filter((line) => !isBlankLiveLine(line));
+      if (contentLines.length === 0 && multipleBlocks) {
+        pendingList = null;
+        return;
+      }
+      if (!pendingList || block.previousElementSibling !== pendingList) {
+        pendingList = document.createElement('ul');
+        block.before(pendingList);
+      }
+      (contentLines.length > 0 ? contentLines : [[]]).forEach((line) => {
+        caretItem = createLiveTaskItem(line);
+        pendingList.appendChild(caretItem);
+      });
+      block.remove();
+    });
+  }
+
+  if (caretItem) {
+    // The caret goes to the end of the last to-do, so typing carries on there.
+    const selection = window.getSelection();
+    const caret = document.createRange();
+    const host = caretItem.firstElementChild && caretItem.firstElementChild.nodeName === 'P'
+      ? caretItem.firstElementChild
+      : caretItem;
+    const trailingBreak = host.lastChild && host.lastChild.nodeName === 'BR' ? host.lastChild : null;
+    if (trailingBreak) caret.setStartBefore(trailingBreak);
+    else {
+      caret.selectNodeContents(host);
+      caret.collapse(false);
+    }
+    selection.removeAllRanges();
+    selection.addRange(caret);
+  }
+  commitLiveFormatting();
+}
+
+// Enter in a to-do starts another to-do. On an empty one it ends the list
+// instead, the way Enter on an empty bullet does: the box is taken off and the
+// browser's own handling of an empty item takes over.
+function handleLiveTaskItemEnter(e) {
+  const selection = window.getSelection();
+  if (!selection.rangeCount || !selection.isCollapsed) return false;
+  const anchor = selection.anchorNode;
+  const element = anchor && (anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement);
+  const item = element && element.closest('li');
+  if (!item || !previewContent.contains(item)) return false;
+  if (!getTaskItemCheckbox(item)) return false;
+  if ((item.textContent || '').replace(/ /g, ' ').trim() || item.querySelector('ul, ol, img')) return false;
+  if (typeof document.execCommand !== 'function') return false;
+
+  e.preventDefault();
+  item.replaceChildren(document.createElement('br'));
+  const caret = document.createRange();
+  caret.setStart(item, 0);
+  caret.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(caret);
+  document.execCommand('insertParagraph');
+  return true;
+}
+
+function continueLiveTaskList() {
+  const selection = window.getSelection();
+  if (!selection.rangeCount) return;
+  const anchor = selection.anchorNode;
+  const element = anchor && (anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement);
+  const item = element && element.closest('li');
+  if (!item || !previewContent.contains(item) || getTaskItemCheckbox(item)) return;
+  const previous = item.previousElementSibling;
+  if (!previous || previous.nodeName !== 'LI' || !getTaskItemCheckbox(previous)) return;
+
+  const caretAtStart = selection.isCollapsed && getCaretCharOffset(item) === 0;
+  addTaskCheckboxToItem(item);
+  if (!caretAtStart) return;
+  const host = item.firstElementChild && item.firstElementChild.nodeName === 'P' ? item.firstElementChild : item;
+  const caret = document.createRange();
+  caret.setStart(host, 2); // after the box and its space
+  caret.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(caret);
+}
+
 function clearFormattingUniversal() {
   if (!savedLiveSelection) {
     restoreSavedTextareaSelection();
@@ -2536,7 +2888,34 @@ function configureMarkdownRenderer() {
   // and Turndown maps <mark> back to ==text==. Standard Markdown has no highlight
   // syntax, so without this the marks rendered as literal "==" and vanished from
   // live mode on the next re-render (mode or file switch).
-  if (typeof marked.use === 'function') marked.use({ extensions: [highlightMarkdownExtension] });
+  if (typeof marked.use === 'function') {
+    marked.use({
+      extensions: [highlightMarkdownExtension],
+      renderer: { checkbox: renderTaskCheckbox },
+      walkTokens: promoteEmptyTaskItem
+    });
+  }
+}
+
+// marked renders task boxes disabled, which made every to-do read-only. The
+// click is handled by handleTaskCheckboxClick, which writes the change back to
+// the Markdown source instead of only flipping the box on screen.
+function renderTaskCheckbox({ checked }) {
+  return `<input type="checkbox" class="task-list-checkbox"${checked ? ' checked=""' : ''}>`;
+}
+
+// GFM needs a space after "[ ]", so a to-do with no text yet ("- [ ]") rendered
+// as the literal brackets. Live mode serialises a freshly inserted empty to-do
+// exactly that way (the trailing space is trimmed), so without this the box
+// turned into text on the next re-render.
+function promoteEmptyTaskItem(token) {
+  if (token.type !== 'list_item' || token.task) return;
+  const match = /^\[([ xX])\]$/.exec((token.text || '').trim());
+  if (!match) return;
+  token.task = true;
+  token.checked = match[1] !== ' ';
+  token.text = '';
+  token.tokens = [];
 }
 
 const highlightMarkdownExtension = {
@@ -4085,6 +4464,42 @@ function initTurndown() {
       }
     });
 
+    // Chromium also parks a placeholder <br> in a list item that holds nothing
+    // but a to-do box. As "\n" it would split the item and leave a stray
+    // indented blank line in the source.
+    turndownService.addRule('listItemPlaceholderBreak', {
+      filter: function (node) {
+        return node.nodeName === 'BR' && node.parentNode && node.parentNode.nodeName === 'LI' &&
+          !isInsideHeading(node) && !hasSiblingContent(node, 'after');
+      },
+      replacement: function () {
+        return '';
+      }
+    });
+
+    // Turndown keeps only text content, so a to-do box vanished on the first
+    // live-mode serialise and "- [ ] task" came back as a plain "- task".
+    turndownService.addRule('taskListCheckbox', {
+      filter: function (node) {
+        return node.nodeName === 'INPUT' &&
+          String(node.getAttribute('type') || '').toLowerCase() === 'checkbox';
+      },
+      replacement: function (_content, node) {
+        const next = node.nextSibling;
+        const spaced = next && next.nodeType === 3 && /^\s/.test(next.nodeValue || '');
+        return (node.hasAttribute('checked') ? '[x]' : '[ ]') + (spaced ? '' : ' ');
+      }
+    });
+
+    // Turndown has no strikethrough rule either: <del> kept its text but lost
+    // the ~~ markers, so a struck-through line was un-struck on save.
+    turndownService.addRule('strikethrough', {
+      filter: ['del', 's', 'strike'],
+      replacement: function (content) {
+        return content.trim() ? `~~${content}~~` : content;
+      }
+    });
+
     // Convert each HTML table once. Handling tr/td independently causes body
     // rows to be mistaken for headers and repeatedly reintroduces | --- | rows.
     turndownService.addRule('tables', {
@@ -4603,7 +5018,8 @@ function syncLiveContentToTextarea() {
   }
 }
 
-function handleLiveEditInput() {
+function handleLiveEditInput(e) {
+  if (e && e.inputType === 'insertParagraph') continueLiveTaskList();
   // Only sync HTML→Markdown, do NOT re-render while user is typing
   syncLiveContentToTextarea();
   scheduleLiveViewportUpdate();
@@ -4794,6 +5210,7 @@ function handleLiveBeforeInput(e) {
   if (!isRestoringHistory && !(e.inputType || '').startsWith('history')) {
     recordEditorState(e.inputType, e.data);
   }
+  if (e.inputType === 'insertParagraph') handleLiveTaskItemEnter(e);
 }
 
 function handleLiveEditBlur(e) {

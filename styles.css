@@ -1302,6 +1302,41 @@ body.sidebar-resizing {
   margin-bottom: 0.25em;
 }
 
+/* To-do items: the box takes the bullet's place. A loose list puts the box
+   inside the item's first paragraph, so both shapes are matched. */
+.markdown-body li:has(> input[type="checkbox"]:first-child),
+.markdown-body li:has(> p:first-child > input[type="checkbox"]:first-child) {
+  list-style: none;
+}
+
+.markdown-body li > input[type="checkbox"]:first-child,
+.markdown-body li > p:first-child > input[type="checkbox"]:first-child {
+  width: 1em;
+  height: 1em;
+  margin: 0 0.35em 0 -1.4em;
+  vertical-align: -0.12em;
+  accent-color: var(--accent-color);
+  cursor: pointer;
+}
+
+/* Done to-dos are struck through and dimmed. */
+.markdown-body li:has(> input[type="checkbox"]:first-child:checked),
+.markdown-body li:has(> p:first-child > input[type="checkbox"]:first-child:checked) {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+/* text-decoration cannot be switched off in a descendant, only kept from
+   reaching it: an inline-block is not decorated by its ancestors, so open
+   sub-items under a done to-do are not struck through with it. */
+.markdown-body li:has(> input[type="checkbox"]:first-child:checked) > :is(ul, ol),
+.markdown-body li:has(> p:first-child > input[type="checkbox"]:first-child:checked) > :is(ul, ol) {
+  display: inline-block;
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--text-main);
+}
+
 .markdown-body blockquote {
   padding: 0.6em 1.2em;
   color: var(--text-muted);
