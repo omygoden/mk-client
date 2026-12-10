@@ -1374,6 +1374,32 @@ body.sidebar-resizing {
   font-size: inherit;
 }
 
+/* Mermaid: the fence is folded away behind its drawing. Live mode unfolds it
+   while the caret is inside, and a diagram that fails to render keeps it shown. */
+.markdown-body pre.mermaid-source {
+  display: none;
+}
+
+.markdown-body.live-edit-mode pre.mermaid-source.mermaid-editing,
+.markdown-body pre.mermaid-source.mermaid-error {
+  display: block;
+}
+
+.markdown-body .mermaid-diagram {
+  margin-bottom: 1.2em;
+  user-select: none;
+}
+
+.markdown-body.live-edit-mode .mermaid-diagram {
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.markdown-body.live-edit-mode .mermaid-diagram:hover {
+  outline: 1px dashed var(--border-color);
+  outline-offset: 4px;
+}
+
 .markdown-body img {
   max-width: 100%;
   border-radius: 6px;

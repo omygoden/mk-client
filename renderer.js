@@ -320,6 +320,7 @@ function setupEventListeners() {
     }
     bodyElement.classList.add(chosenTheme);
     localStorage.setItem('markdown-theme', chosenTheme);
+    syncMermaidDiagrams();
   });
 
   // --- Window Controls ---
@@ -785,6 +786,8 @@ function setupEventListeners() {
   markdownTextarea.addEventListener('contextmenu', showEditorContextMenu);
   previewContent.addEventListener('contextmenu', showEditorContextMenu);
   previewContent.addEventListener('mousedown', handleTaskCheckboxMouseDown);
+  previewContent.addEventListener('mousedown', handleMermaidHostMouseDown);
+  document.addEventListener('selectionchange', updateMermaidEditingState);
   previewContent.addEventListener('click', handleTaskCheckboxClick);
 
   // Keep the caret where the user right-clicked: without this the mousedown moves
@@ -2947,6 +2950,202 @@ function renderMarkdown() {
   const safeHtml = DOMPurify.sanitize(rawHtml);
 
   previewContent.innerHTML = safeHtml;
+  syncMermaidDiagrams();
+}
+
+// --- Mermaid diagrams ---
+// A ```mermaid fence stays in the document as its ordinary <pre><code> block, so
+// Turndown keeps writing it back unchanged. The drawing goes in a sibling host
+// whose SVG lives in a shadow root: outerHTML, textContent and the caret/find
+// text walkers never see it, so it cannot leak into the Markdown or shift the
+// character offsets that undo and find rely on.
+const MERMAID_HOST_CLASS = 'mermaid-diagram';
+const MERMAID_SOURCE_CLASS = 'mermaid-source';
+const MERMAID_RENDER_DEBOUNCE_MS = 300;
+const mermaidSvgCache = new Map(); // `${theme}\n${source}` -> { svg } | { error }
+const mermaidHostState = new WeakMap(); // host -> key it currently shows
+let mermaidRenderSeq = 0;
+let mermaidSyncTimer = null;
+let mermaidInitializedTheme = null;
+
+function isMermaidAvailable() {
+  return typeof mermaid !== 'undefined' && typeof mermaid.render === 'function';
+}
+
+function isMermaidSourceBlock(node) {
+  if (!node || node.nodeName !== 'PRE') return false;
+  const code = node.firstElementChild;
+  return Boolean(code && code.nodeName === 'CODE' && code.classList.contains('language-mermaid'));
+}
+
+function isMermaidHost(node) {
+  return Boolean(node && node.nodeType === 1 && node.classList && node.classList.contains(MERMAID_HOST_CLASS));
+}
+
+function getMermaidTheme() {
+  const bg = getComputedStyle(document.body).getPropertyValue('--bg-primary').trim();
+  const match = /^#([0-9a-f]{6})$/i.exec(bg);
+  if (!match) return 'default';
+  const value = parseInt(match[1], 16);
+  const luminance = (0.299 * (value >> 16) + 0.587 * ((value >> 8) & 255) + 0.114 * (value & 255)) / 255;
+  return luminance < 0.5 ? 'dark' : 'default';
+}
+
+function ensureMermaidInitialized(theme) {
+  if (mermaidInitializedTheme === theme) return;
+  mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme });
+  mermaidInitializedTheme = theme;
+}
+
+function createMermaidHost() {
+  const host = document.createElement('div');
+  host.className = MERMAID_HOST_CLASS;
+  host.contentEditable = 'false';
+  const shadow = host.attachShadow({ mode: 'open' });
+  shadow.innerHTML = '<style>:host{display:block}.wrap{display:flex;justify-content:center;overflow-x:auto}' +
+    '.wrap svg{max-width:100%;height:auto}.error{white-space:pre-wrap;font:12px/1.5 monospace;color:#e5534b;' +
+    'padding:8px 12px;border:1px dashed currentColor;border-radius:6px}</style><div class="wrap"></div>';
+  return host;
+}
+
+function paintMermaidHost(host, pre, result) {
+  const wrap = host.shadowRoot.querySelector('.wrap');
+  if (result.error) {
+    wrap.innerHTML = '<div class="error"></div>';
+    wrap.firstChild.textContent = `Mermaid 渲染失败：${result.error}`;
+  } else {
+    wrap.innerHTML = result.svg;
+  }
+  // A broken diagram keeps its source on screen so it can be fixed in place.
+  pre.classList.toggle('mermaid-error', Boolean(result.error));
+}
+
+async function renderMermaidSource(source, theme) {
+  const key = `${theme}\n${source}`;
+  if (mermaidSvgCache.has(key)) return mermaidSvgCache.get(key);
+  ensureMermaidInitialized(theme);
+  let result;
+  try {
+    const { svg } = await mermaid.render(`mk-mermaid-${++mermaidRenderSeq}`, source);
+    result = { svg };
+  } catch (err) {
+    result = { error: (err && err.message) || String(err) };
+  }
+  if (mermaidSvgCache.size > 200) mermaidSvgCache.clear();
+  mermaidSvgCache.set(key, result);
+  return result;
+}
+
+// Bring every mermaid fence in the rendered pane in line with its drawing:
+// create missing hosts, redraw changed ones and drop hosts whose fence is gone.
+function syncMermaidDiagrams() {
+  clearTimeout(mermaidSyncTimer);
+  mermaidSyncTimer = null;
+  if (!previewContent || !isMermaidAvailable() || typeof previewContent.querySelectorAll !== 'function') return;
+
+  previewContent.querySelectorAll(`.${MERMAID_HOST_CLASS}`).forEach((host) => {
+    if (!isMermaidSourceBlock(host.previousElementSibling)) host.remove();
+  });
+
+  const pres = Array.from(previewContent.querySelectorAll('pre'));
+  if (pres.length === 0) return;
+  const theme = getMermaidTheme();
+
+  for (const pre of pres) {
+    if (!isMermaidSourceBlock(pre)) {
+      pre.classList.remove(MERMAID_SOURCE_CLASS, 'mermaid-error');
+      continue;
+    }
+    if (!pre.classList.contains(MERMAID_SOURCE_CLASS)) pre.classList.add(MERMAID_SOURCE_CLASS);
+
+    let host = pre.nextElementSibling;
+    // A pasted copy of a host comes without its shadow root, so it cannot draw.
+    if (isMermaidHost(host) && !host.shadowRoot) {
+      host.remove();
+      host = null;
+    }
+    if (!isMermaidHost(host)) {
+      host = createMermaidHost();
+      pre.after(host);
+    }
+
+    const source = pre.textContent.replace(/\s+$/, '');
+    const key = `${theme}\n${source}`;
+    if (mermaidHostState.get(host) === key) continue;
+    mermaidHostState.set(host, key);
+
+    if (!source.trim()) {
+      paintMermaidHost(host, pre, { svg: '' });
+      continue;
+    }
+    const cached = mermaidSvgCache.get(key);
+    if (cached) {
+      paintMermaidHost(host, pre, cached);
+      continue;
+    }
+    renderMermaidSource(source, theme).then((result) => {
+      if (mermaidHostState.get(host) === key && host.isConnected) paintMermaidHost(host, pre, result);
+    });
+  }
+}
+
+function scheduleMermaidSync() {
+  if (!isMermaidAvailable()) return;
+  clearTimeout(mermaidSyncTimer);
+  mermaidSyncTimer = setTimeout(syncMermaidDiagrams, MERMAID_RENDER_DEBOUNCE_MS);
+}
+
+// Live mode shows the drawing and folds the fence away until the caret is in it.
+function updateMermaidEditingState() {
+  if (currentViewMode !== 'live' || !previewContent) return;
+  const selection = window.getSelection();
+  const anchor = selection && selection.rangeCount ? selection.anchorNode : null;
+  let active = null;
+  if (anchor && previewContent.contains(anchor)) {
+    const element = anchor.nodeType === 1 ? anchor : anchor.parentElement;
+    active = element && element.closest(`pre.${MERMAID_SOURCE_CLASS}`);
+  }
+  previewContent.querySelectorAll(`pre.${MERMAID_SOURCE_CLASS}.mermaid-editing`).forEach((pre) => {
+    if (pre !== active) pre.classList.remove('mermaid-editing');
+  });
+  if (active && !active.classList.contains('mermaid-editing')) active.classList.add('mermaid-editing');
+}
+
+// Clicking a drawing in live mode opens its source with the caret at the start.
+function handleMermaidHostMouseDown(e) {
+  if (currentViewMode !== 'live' || e.button !== 0) return;
+  const host = e.target && e.target.closest && e.target.closest(`.${MERMAID_HOST_CLASS}`);
+  if (!host || !previewContent.contains(host)) return;
+  const pre = host.previousElementSibling;
+  if (!isMermaidSourceBlock(pre)) return;
+  e.preventDefault();
+  pre.classList.add('mermaid-editing');
+  previewContent.focus({ preventScroll: true });
+  const range = document.createRange();
+  range.setStart(pre.firstElementChild, 0);
+  range.collapse(true);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+// The drawings live in shadow roots, which innerHTML leaves out. Exports get a
+// copy of the pane with each drawing inlined in place of its folded source.
+function getExportableRenderedHtml() {
+  const clone = previewContent.cloneNode(true);
+  const originals = previewContent.querySelectorAll(`.${MERMAID_HOST_CLASS}`);
+  clone.querySelectorAll(`.${MERMAID_HOST_CLASS}`).forEach((host, index) => {
+    const original = originals[index];
+    const wrap = original && original.shadowRoot && original.shadowRoot.querySelector('.wrap');
+    host.removeAttribute('contenteditable');
+    host.setAttribute('style', 'display:flex;justify-content:center;margin-bottom:1.2em');
+    host.innerHTML = wrap ? wrap.innerHTML : '';
+    const pre = host.previousElementSibling;
+    if (pre && pre.classList.contains(MERMAID_SOURCE_CLASS) && !pre.classList.contains('mermaid-error')) {
+      pre.remove();
+    }
+  });
+  return clone.innerHTML;
 }
 
 // --- Document Outline Generator ---
@@ -4357,7 +4556,7 @@ function makeTreeNodeDraggable(node, file) {
 // --- Export Functions ---
 async function exportPdf() {
   // Grab the rendered HTML inside previewContent
-  const htmlContent = previewContent.innerHTML;
+  const htmlContent = getExportableRenderedHtml();
   if (!htmlContent || htmlContent.trim() === '') {
     await showAlert('Document is empty, nothing to export.');
     return;
@@ -4380,7 +4579,7 @@ async function exportPdf() {
 }
 
 async function exportHtml() {
-  const htmlContent = previewContent.innerHTML;
+  const htmlContent = getExportableRenderedHtml();
   if (!htmlContent || htmlContent.trim() === '') {
     await showAlert('Document is empty, nothing to export.');
     return;
@@ -4819,6 +5018,7 @@ function renderLiveEditMode() {
 
   // Parse Markdown to HTML, preserving empty lines
   previewContent.innerHTML = parseMarkdownPreservingEmptyLines(markdownText);
+  syncMermaidDiagrams();
 
   resetLiveBlockCache();
   invalidateLiveHeadingElements();
@@ -4882,6 +5082,7 @@ function reRenderSingleBlock(blockElement) {
   while (temp.firstChild) {
     parent.insertBefore(temp.firstChild, nextSibling);
   }
+  syncMermaidDiagrams();
 }
 
 // Re-render only when the user CLICKS into a different block (not on keyboard)
@@ -4946,6 +5147,9 @@ function serializeLiveEditMarkdown() {
   flushLiveMutations();
 
   const blocks = Array.from(previewContent.childNodes).map(node => {
+    // A diagram is drawn from the fence before it and holds no Markdown itself.
+    if (isMermaidHost(node)) return '';
+
     if (isEmptyLiveBlock(node)) {
       liveBlockMarkdownCache.delete(node);
       liveDirtyBlocks.delete(node);
@@ -5023,6 +5227,7 @@ function handleLiveEditInput(e) {
   // Only sync HTML→Markdown, do NOT re-render while user is typing
   syncLiveContentToTextarea();
   scheduleLiveViewportUpdate();
+  scheduleMermaidSync();
   // Mark the current block as modified so it gets re-rendered when user clicks away
   const block = getCurrentLiveBlock();
   if (block) liveEditedBlocks.add(block);
