@@ -517,7 +517,7 @@ ipcMain.handle('dir:listMarkdown', async (event, dirPath) => {
       return results.sort((a, b) => {
         if (a.isDirectory && !b.isDirectory) return -1;
         if (!a.isDirectory && b.isDirectory) return 1;
-        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
       });
     };
 

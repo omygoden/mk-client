@@ -4318,7 +4318,7 @@ function sortFiles(files, sortBy) {
 
     let compareVal = 0;
     if (sortBy === 'name') {
-      compareVal = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      compareVal = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
     } else if (sortBy === 'birthtime') {
       compareVal = (b.birthtime || 0) - (a.birthtime || 0);
     } else if (sortBy === 'mtime') {
@@ -4329,7 +4329,7 @@ function sortFiles(files, sortBy) {
 
     // Stable sort fallback to name sorting
     if (compareVal === 0) {
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
     }
     return compareVal;
   });
